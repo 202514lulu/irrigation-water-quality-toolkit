@@ -1,0 +1,7 @@
+# 脚本必须保持 LF，否则 shebang 在 Linux/macOS 上会报
+# "bad interpreter: /bin/bash^M"
+*.sh  text eol=lf
+*.py  text eol=lf
+
+# 其余按平台自动处理
+* text=auto

@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""灌溉水质指标批量计算 + 经典判别图绘制
+
+用法（在 WSL 里）
+-----------------
+    python compute_iqi.py                    # 读 data/ 下的 xlsx/csv
+    python compute_iqi.py 某文件.xlsx         # 指定文件
+    python compute_iqi.py --demo             # 用模拟数据跑通流程（没有数据也能试）
+
+输出目录 out/
+    01_指标计算结果.xlsx      全部中间量与指标、等级
+    02_离子平衡校核.xlsx      单独一张，附超标清单
+    03_判别图.png             USSL / Wilcox / Doneen 三联图
+    04_风险热图.png           各样品 × 各指标的适宜性等级
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import iqi_core as core
+
+# --------------------------------------------------------------------------
+# 中文字体：自动在多个候选位置里找第一个可用的
+# --------------------------------------------------------------------------
+CJK_CANDIDATES = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+    "/mnt/c/Windows/Fonts/msyh.ttc",
+    "/mnt/c/Windows/Fonts/simhei.ttf",
+    "/mnt/c/Windows/Fonts/simsun.ttc",
+]
+
+
+CJK_FAMILIES = [
+    "Noto Sans CJK SC", "Noto Sans CJK JP", "Source Han Sans SC",
+    "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "AR PL UMing CN",
+    "Noto Sans SC", "Microsoft YaHei", "SimHei", "SimSun",
+]
+
+
+def setup_cjk_font():
+    """让 matplotlib 能显示中文。返回实际用上的字体名（没找到则 None）。
+
+    策略：先按字体族名找（Windows / 多数 Linux 桌面都命中），
+    再退回到逐个文件路径注册（WSL 无桌面环境的常见情形）。
+    """
+    import matplotlib
+    from matplotlib import font_manager
+
+    matplotlib.rcParams["axes.unicode_minus"] = False
+
+    installed = {f.name for f in font_manager.fontManager.ttflist}
+    for fam in CJK_FAMILIES:
+        if fam in installed:
+            matplotlib.rcParams["font.sans-serif"] = [fam, "DejaVu Sans"]
+            print(f"[字体] 使用 {fam}")
+            return fam
+
+    for path in CJK_CANDIDATES:
+        p = Path(path)
+        if p.exists():
+            try:
+                font_manager.fontManager.addfont(str(p))
+                name = font_manager.FontProperties(fname=str(p)).get_name()
+                matplotlib.rcParams["font.sans-serif"] = [name, "DejaVu Sans"]
+                matplotlib.rcParams["axes.unicode_minus"] = False
+                print(f"[字体] 使用 {name}  ({path})")
+                return path
+            except Exception as e:  # noqa: BLE001
+                print(f"[字体] {path} 加载失败：{e}")
+    print("[字体] 未找到中文字体，图内中文会显示成方块。")
+    print("       解决：sudo apt install -y fonts-wqy-microhei  然后重新运行")
+    matplotlib.rcParams["axes.unicode_minus"] = False
+    return None
+
+
+# 等级 → 颜色（0 良好 / 1 边缘 / 2 不宜）
+GRADE_COLOR = {0: "#5DCAA5", 1: "#EF9F27", 2: "#E24B4A"}
+COLOR_MAP = {
+    "S1 低": 0, "S2 中": 0, "S3 高": 1, "S4 极高": 2,
+    "C1 低": 0, "C2 中": 0, "C3 高": 1, "C4 极高": 2,
+    "优良": 0, "良好": 0, "允许": 1, "可疑": 1, "不宜": 2,
+    "安全": 0, "边缘": 1, "不适宜": 2, "有害": 2,
+    "适宜": 0, "Class I 适宜": 0, "Class II 良好": 1, "Class III 不适宜": 2,
+}
+
+
+def grade_number(series: pd.Series) -> np.ndarray:
+    return series.astype(str).map(COLOR_MAP).fillna(0).to_numpy()
+
+
+# --------------------------------------------------------------------------
+# 绘图
+# --------------------------------------------------------------------------
+def plot_classic(summary: pd.DataFrame, out_png: Path, ec: pd.Series, ids: list):
+    import matplotlib.pyplot as plt
+
+    sar = summary["SAR"].to_numpy()
+    napct = summary["Na_pct"].to_numpy()
+    pi = summary["PI"].to_numpy()
+    ecv = pd.to_numeric(ec, errors="coerce").to_numpy()
+    total_ion = pd.to_numeric(summary["阳离子合计_meq"], errors="coerce").to_numpy()
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+    # ---------- (a) USSL：EC ~ SAR ----------
+    ax = axes[0]
+    ax.set_xscale("log")
+    ax.set_xlim(100, 5000)
+    ax.set_ylim(0, 30)
+    for x in (250, 750, 2250):
+        ax.axvline(x, color="#888780", lw=0.8, ls="--")
+    for y in (10, 18, 26):
+        ax.axhline(y, color="#888780", lw=0.8, ls="--")
+    for i, lab in enumerate(["C1", "C2", "C3", "C4"]):
+        xs = [100, 250, 750, 2250, 5000]
+        ax.text(np.sqrt(xs[i] * xs[i + 1]), 28.8, lab, ha="center",
+                va="top", fontsize=9, color="#5F5E5A")
+    for i, lab in enumerate(["S1", "S2", "S3", "S4"]):
+        ys = [0, 10, 18, 26, 30]
+        ax.text(105, (ys[i] + ys[i + 1]) / 2, lab, ha="left",
+                va="center", fontsize=9, color="#5F5E5A")
+    ax.scatter(ecv, sar, s=42, c="#378ADD", edgecolors="white",
+               linewidths=0.6, zorder=3)
+    ax.set_xlabel("EC (µS/cm, 25℃)")
+    ax.set_ylabel("SAR")
+    ax.set_title("(a) USSL 图 — 盐分与钠害风险")
+
+    # ---------- (b) Wilcox：EC ~ Na% ----------
+    ax = axes[1]
+    ax.set_xscale("log")
+    ax.set_xlim(100, 5000)
+    ax.set_ylim(0, 100)
+    bands = [(0, 20, "优良", 0), (20, 40, "良好", 0),
+             (40, 60, "允许", 1), (60, 80, "可疑", 1), (80, 100, "不宜", 2)]
+    for lo, hi, lab, lv in bands:
+        ax.axhspan(lo, hi, color=GRADE_COLOR[lv], alpha=0.12, zorder=0)
+        ax.text(4900, (lo + hi) / 2, lab, ha="right", va="center",
+                fontsize=9, color="#5F5E5A",
+                bbox=dict(facecolor="white", edgecolor="none", alpha=0.8, pad=1.5))
+    ax.scatter(ecv, napct, s=42, c="#534AB7", edgecolors="white",
+               linewidths=0.6, zorder=3)
+    ax.set_xlabel("EC (µS/cm, 25℃)")
+    ax.set_ylabel("Na+ (%)")
+    ax.set_title("(b) Wilcox 图 — 钠百分比")
+
+    # ---------- (c) Doneen：总离子 ~ PI ----------
+    ax = axes[2]
+    ax.set_xlim(0, max(40, np.nanmax(total_ion) * 1.15 if np.isfinite(total_ion).any() else 40))
+    ax.set_ylim(0, 100)
+    ax.axhspan(75, 100, color=GRADE_COLOR[0], alpha=0.12, zorder=0)
+    ax.axhspan(25, 75, color=GRADE_COLOR[1], alpha=0.12, zorder=0)
+    ax.axhspan(0, 25, color=GRADE_COLOR[2], alpha=0.12, zorder=0)
+    ax.axhline(75, color="#888780", lw=0.8, ls="--")
+    ax.axhline(25, color="#888780", lw=0.8, ls="--")
+    for y, lab in [(87, "Class I 适宜"), (50, "Class II 良好"),
+                   (12, "Class III 不适宜")]:
+        ax.text(ax.get_xlim()[1] * 0.98, y, lab, ha="right",
+                va="center", fontsize=9, color="#5F5E5A",
+                bbox=dict(facecolor="white", edgecolor="none", alpha=0.8, pad=1.5))
+    ax.scatter(total_ion, pi, s=42, c="#D85A30", edgecolors="white",
+               linewidths=0.6, zorder=3)
+    ax.set_xlabel("总离子浓度 (meq/L)")
+    ax.set_ylabel("PI (%)")
+    ax.set_title("(c) Doneen 图 — 渗透指数")
+
+    fig.suptitle("地下水灌溉水质判别图（n=%d）" % len(summary), fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(out_png, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[出图] {out_png}")
+
+
+def plot_risk_heatmap(summary: pd.DataFrame, grades: pd.DataFrame,
+                      out_png: Path, ids: list):
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap, BoundaryNorm
+
+    cols = [c for c in grades.columns]
+    mat = np.column_stack([grade_number(grades[c]) for c in cols])
+    cmap = ListedColormap([GRADE_COLOR[0], GRADE_COLOR[1], GRADE_COLOR[2]])
+    norm = BoundaryNorm([-0.5, 0.5, 1.5, 2.5], cmap.N)
+
+    h = max(3.0, 0.32 * len(summary) + 1.8)
+    fig, ax = plt.subplots(figsize=(8.2, h))
+    ax.imshow(mat, cmap=cmap, norm=norm, aspect="auto")
+    ax.set_xticks(range(len(cols)))
+    ax.set_xticklabels([c.replace("_等级", "") for c in cols],
+                       rotation=30, ha="right")
+    ax.set_yticks(range(len(summary)))
+    ax.set_yticklabels([str(i) for i in ids], fontsize=8)
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            txt = ["适", "边", "险"][int(mat[i, j])]
+            ax.text(j, i, txt, ha="center", va="center",
+                    fontsize=8, color="white")
+    ax.set_title("各样点 × 各指标适宜性（适=符合 边=边缘 险=超限）")
+    handles = [plt.Rectangle((0, 0), 1, 1, color=GRADE_COLOR[k])
+               for k in (0, 1, 2)]
+    ax.legend(handles, ["符合", "边缘", "超限"], loc="upper left",
+              bbox_to_anchor=(1.01, 1.0), frameon=False, fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[出图] {out_png}")
+
+
+# --------------------------------------------------------------------------
+# 模拟数据（用于在拿到真实数据前跑通流程）
+# --------------------------------------------------------------------------
+def demo_data(n: int = 24, seed: int = 7) -> pd.DataFrame:
+    """构造一份**电荷基本平衡**的模拟数据，用于在拿到真实数据前跑通流程。
+
+    做法：先定阳离子当量总量，按比例拆成 Na/K/Ca/Mg；
+    阴离子当量总量与之相等，再拆成 HCO3/Cl/SO4/CO3；最后按当量质量折算回 mg/L。
+    另加 ±2% 的随机不平衡，模拟真实实验室误差。
+    """
+    rng = np.random.default_rng(seed)
+
+    tc = rng.lognormal(mean=np.log(14.0), sigma=0.75, size=n)   # 阳离子总当量 meq/L
+
+    # 阳离子比例：钠占比用 beta 分布放宽，覆盖从优质淡水到高钠水的范围
+    f_na = rng.beta(1.8, 2.6, size=n)
+    f_k = rng.uniform(0.005, 0.04, size=n)
+    rest = 1.0 - f_na - f_k
+    f_ca = rng.beta(2.5, 2.5, size=n) * rest
+    f_mg = rest - f_ca
+    w_cat = np.column_stack([f_na, f_k, f_ca, f_mg])            # Na K Ca Mg
+
+    w_an = rng.dirichlet([3.2, 2.2, 1.8, 0.30], size=n)         # HCO3 Cl SO4 CO3
+
+    cat = tc[:, None] * w_cat
+    an = tc[:, None] * w_an * rng.uniform(0.98, 1.02, n)[:, None]
+    an[:, 3] = np.where(rng.random(n) < 0.45, 0.0, an[:, 3])     # 部分样品 CO3 未检出
+
+    def mg(meq: np.ndarray, ion: str) -> np.ndarray:
+        return np.round(meq * core.EQUIV_WEIGHT[ion], 2)
+
+    K, Na, Ca, Mg = mg(cat[:, 1], "K"), mg(cat[:, 0], "Na"), \
+        mg(cat[:, 2], "Ca"), mg(cat[:, 3], "Mg")
+    HCO3, Cl, SO4, CO3 = mg(an[:, 0], "HCO3"), mg(an[:, 1], "Cl"), \
+        mg(an[:, 2], "SO4"), mg(an[:, 3], "CO3")
+
+    tds = np.round(K + Na + Ca + Mg + HCO3 + Cl + SO4 + CO3, 1)
+
+    return pd.DataFrame({
+        "编号": [f"S{i:02d}" for i in range(1, n + 1)],
+        "经度": np.round(rng.uniform(80.5, 82.5, n), 4),
+        "纬度": np.round(rng.uniform(43.0, 44.2, n), 4),
+        "pH": np.round(rng.normal(7.7, 0.35, n), 2),
+        "EC_uScm": np.round(tds / 0.64, 0),
+        "TDS_mgL": tds,
+        "K_mgL": K, "Na_mgL": Na, "Ca_mgL": Ca, "Mg_mgL": Mg,
+        "CO3_mgL": CO3, "HCO3_mgL": HCO3, "Cl_mgL": Cl, "SO4_mgL": SO4,
+    })
+
+
+# --------------------------------------------------------------------------
+# 主流程
+# --------------------------------------------------------------------------
+def find_input() -> Path | None:
+    for folder in (Path("data"), Path(".")):
+        if not folder.exists():
+            continue
+        for pat in ("*.xlsx", "*.xls", "*.csv"):
+            hits = sorted(folder.glob(pat))
+            if hits:
+                return hits[0]
+    return None
+
+
+def load_any(path: Path) -> pd.DataFrame:
+    if path.suffix.lower() == ".csv":
+        for enc in ("utf-8-sig", "gbk", "utf-8"):
+            try:
+                return pd.read_csv(path, encoding=enc)
+            except UnicodeDecodeError:
+                continue
+        raise RuntimeError(f"无法识别 CSV 编码：{path}")
+    return pd.read_excel(path, sheet_name=0)
+
+
+def check_columns(df: pd.DataFrame) -> list[str]:
+    missing = [f"{i}_mgL" for i in core.REQUIRED_IONS if f"{i}_mgL" not in df.columns]
+    return missing
+
+
+def main() -> int:
+    args = [a for a in sys.argv[1:]]
+    demo = "--demo" in args
+    args = [a for a in args if not a.startswith("--")]
+
+    out_dir = Path("out")
+    out_dir.mkdir(exist_ok=True)
+
+    if demo:
+        print("== 演示模式：使用模拟数据 ==")
+        df = demo_data()
+        src = "模拟数据"
+    elif args:
+        src_path = Path(args[0])
+        if not src_path.exists():
+            print(f"找不到文件：{src_path}")
+            return 1
+        df = load_any(src_path)
+        src = str(src_path)
+    else:
+        src_path = find_input()
+        if src_path is None:
+            print("data/ 目录下没有 xlsx 或 csv 文件。")
+            print("→ 先用 make_template.py 建模板，把数据填进去；")
+            print("→ 或者先跑 `python compute_iqi.py --demo` 看效果。")
+            return 1
+        df = load_any(src_path)
+        src = str(src_path)
+
+    print(f"[输入] {src}   共 {len(df)} 行 × {len(df.columns)} 列")
+
+    missing = check_columns(df)
+    if missing:
+        print("\n[缺少必要的列] " + ", ".join(missing))
+        print("请核对列名——列名必须是 `<离子>_mgL`，例如 Na_mgL、HCO3_mgL。")
+        print("可用 `python make_template.py` 生成标准模板。")
+        return 1
+
+    need_font = setup_cjk_font()
+    result = core.run_all(df, ec_col="EC_uScm")
+    full, bal, summary = result["full"], result["balance"], result["summary"]
+
+    # ---- 写结果 ----
+    f1 = out_dir / "01_指标计算结果.xlsx"
+    with pd.ExcelWriter(f1, engine="openpyxl") as w:
+        full.to_excel(w, sheet_name="指标结果", index=False)
+        bal.to_excel(w, sheet_name="离子平衡校核", index=False)
+        summary.to_excel(w, sheet_name="指标与分级", index=False)
+    print(f"[结果] {f1}")
+
+    # ---- 离子平衡单独一张 + 超标清单 ----
+    ibe = pd.to_numeric(bal["IBE_pct"], errors="coerce")
+    bad = bal[ibe.abs() > 10]
+    f2 = out_dir / "02_离子平衡校核.xlsx"
+    with pd.ExcelWriter(f2, engine="openpyxl") as w:
+        bal.to_excel(w, sheet_name="全部样品", index=False)
+        if len(bad):
+            bad.to_excel(w, sheet_name="超限样品(需复核)", index=False)
+    print(f"[结果] {f2}")
+
+    # ---- 控制台摘要 ----
+    print("\n================ 摘要 ================")
+    print(f"|IBE| 最大 {ibe.abs().max():.2f}% ，"
+          f"合格(<5%) {(ibe.abs() < 5).sum()} 个，"
+          f"超限(>10%) {(ibe.abs() > 10).sum()} 个")
+    if (ibe.abs() > 10).any():
+        print("  ⚠ 超限样品：" +
+              ", ".join(str(x) for x in bal.index[ibe.abs() > 10]))
+
+    print("\n--- 各指标分级统计 ---")
+    for col in [c for c in summary.columns if c.endswith("_等级")]:
+        vc = summary[col].astype(str).value_counts()
+        print(f"  {col.replace('_等级', ''):8s} " +
+              "  ".join(f"{k}:{v}" for k, v in vc.items()))
+    if "EC来源" in summary.columns:
+        print(f"\nEC 数据来源：{summary['EC来源'].iloc[0]}")
+        if "估算" in str(summary["EC来源"].iloc[0]):
+            print("  ⚠ 盐分分级用的是 TDS 估算值，正式发表前请用实测 EC 复核。")
+    print("======================================\n")
+
+    # ---- 出图 ----
+    try:
+        ids = (df["编号"] if "编号" in df.columns
+               else pd.Series(range(1, len(df) + 1))).astype(str).tolist()
+        if need_font is not None:
+            plot_classic(summary, out_dir / "03_判别图.png",
+                         summary["EC_uScm_用于分级"], ids)
+            plot_risk_heatmap(summary, result["grades"],
+                              out_dir / "04_风险热图.png", ids)
+        else:
+            print("[跳过出图] 没有中文字体，先装了再跑；计算结果是好的。")
+    except Exception as e:  # noqa: BLE001
+        print(f"[出图失败] {e}\n计算结果已正常写出，不影响数据部分。")
+
+    print("完成。去 out/ 目录看结果。")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

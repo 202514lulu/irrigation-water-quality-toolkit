@@ -1,0 +1,23 @@
+# —— 计算结果与数据（务必不入库）——
+# out/ 里是跑出来的指标结果、判别图、风险热图，含真实水样数据
+out/
+data/
+# 表格一律排除：需求表/模板里也带了一整行真实水化学数值
+*.xlsx
+*.xls
+*.csv
+
+# —— Python ——
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# —— 编辑器 / 系统 ——
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
