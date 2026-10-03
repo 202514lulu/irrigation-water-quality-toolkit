@@ -1,0 +1,50 @@
+# 伊犁河流域地下水灌溉适宜性评价 —— 项目依赖
+#
+# 更新：2026-10-01
+# 环境：WSL Ubuntu 26.04 / CPython 3.12.14（uv 管理的 .venv）
+# 用法：
+#   cd ~/development/ili_groundwater
+#   uv pip install -r requirements.txt
+#   国内加速：uv pip install -r requirements.txt --index-url https://mirrors.ustc.edu.cn/pypi/simple/
+
+# ── 一、核心（工具包本体所需：单位换算 / 指标计算 / 出图 / Excel 读写）──────
+numpy>=2.0
+pandas>=2.0
+matplotlib>=3.7
+openpyxl>=3.1
+
+# ── 二、空间分析（路径 A/C：盐分风险空间分异、克里金 + 交叉验证）──────────
+# PyKrige：2D/3D 普通克里金与通用克里金，自带交叉验证 → 报告 RMSE
+pykrige>=1.7
+# scikit-gstat：变异函数估计与模型拟合（球状/指数/高斯对比）
+scikit-gstat>=1.0
+# GSTools：协方差模型、随机场模拟，做不确定度分析
+gstools>=1.7
+
+# ── 三、水化学成因分析（路径 B：从“哪里不行”到“为什么不行”）──────────────
+# WQChartPy：Piper / Stiff / Durov / Schoeller 等 11 种水化学图
+wqchartpy>=0.1.10
+# hgc：离子平衡校核、检出限处理、离子比值、水化学类型分类（依赖 phreeqpython）
+hgc>=0.3.2
+# phreeqpython：PHREEQC 的 Python 封装，算方解石/白云石/石膏饱和指数
+#   注意：wheel 已内置编译好的 PHREEQC 引擎，无需另装 PHREEQC
+phreeqpython>=1.6
+# pygcc：纯 Python 热力学计算，做饱和指数/矿物的轻量备选
+#   ⚠ 注意：pygcc 声明 pandas<3.0，装它会把 pandas 从 3.0.x 降回 2.3.x。
+#     本项目主流程（compute_iqi.py --demo）在 pandas 2.3.3 下已复跑通过，不影响使用。
+#     若你不需要 pygcc，删掉这一行并把 pandas 升回 3.x：
+#         uv pip install --python .venv/bin/python "pandas>=3.0"
+#      升级后务必复跑 compute_iqi.py --demo 验证。
+pygcc>=1.5
+
+# ── 四、暂不安装（需要时再单独装）──────────────────────────────────────────
+# pyEQL：功能对口（活度系数、离子形态、饱和指数），但依赖链过重——
+#        硬依赖 pymatgen-core、maggma（MongoDB 框架）、monty 等，
+#        为算一个饱和指数拖进大半个材料基因组生态，不划算。
+#        若确实需要：uv pip install pyEQL
+# pyequion：纯 Python 电解质平衡，但只有 sdist 且本机无 gcc，装不上。
+#
+# ── 五、中文字体说明 ──────────────────────────────────────────────────────
+# 本项目绘图用 compute_iqi.py 的 setup_cjk_font() 自动找字体，
+# 优先用 Windows 侧字体（/mnt/c/Windows/Fonts/msyh.ttc），因此无需 sudo 装字体。
+# 若该路径不可用，再执行：sudo apt install -y fonts-wqy-microhei

@@ -40,16 +40,20 @@ ls out/                        # 结果全在这里
 ```
 ili_groundwater/
 ├── setup.sh                  环境准备（只需跑一次）
+├── requirements.txt          依赖清单（含 WSL 实测备注）
+├── verify_env.py             环境自检：逐包导入 + 实算验证
 ├── make_template.py          生成数据需求表 → 发给数据提供方
-├── iqi_core.py               计算核心：单位换算 / 离子平衡 / 六项指标 / 分级
+├── iqi_core.py               计算核心：单位换算 / 离子平衡 / 12 项指标 / IWQI / 饱和指数 / 分级
 ├── compute_iqi.py            主流程：读表 → 算 → 写 Excel → 出图
+├── plot_origin.py            成因图：Piper / Gibbs / Durov / Stiff / Schoeller（需 wqchartpy）
 ├── 灌溉水质数据需求表.xlsx     直接发给导师的那张表
 ├── data/                     ← 把真实数据放这里（xlsx 或 csv 都行）
 └── out/                      ← 结果输出
     ├── 01_指标计算结果.xlsx
     ├── 02_离子平衡校核.xlsx
     ├── 03_判别图.png          USSL / Wilcox / Doneen 三联图
-    └── 04_风险热图.png        样品 × 指标的适宜性矩阵
+    ├── 04_风险热图.png        样品 × 指标的适宜性矩阵
+    └── 05_成因图/             plot_origin.py 产出（Piper 等 5 种）
 ```
 
 ---
@@ -93,9 +97,9 @@ K_mgL  Na_mgL  Ca_mgL  Mg_mgL  CO3_mgL  HCO3_mgL  Cl_mgL  SO4_mgL  NO3_mgL
 ## 五、输出说明
 
 **`01_指标计算结果.xlsx`** — 三个工作表
-- `指标结果`：原始数据 + 换算后的 meq/L + 离子平衡 + 12 项指标 + 各指标等级 + 风险分
+- `指标结果`：原始数据 + 换算后的 meq/L + 离子平衡 + 12 项指标 + 各指标等级 + IWQI + 饱和指数 + 风险分
 - `离子平衡校核`：阴/阳离子当量合计与 IBE
-- `指标与分级`：只保留指标与等级，便于直接做表
+- `指标与分级`：只保留指标与等级（含 IWQI 五档），便于直接做表
 
 **`02_离子平衡校核.xlsx`** — 全部样品 + 超限样品清单（附条件格式的判定列）
 
@@ -106,6 +110,10 @@ K_mgL  Na_mgL  Ca_mgL  Mg_mgL  CO3_mgL  HCO3_mgL  Cl_mgL  SO4_mgL  NO3_mgL
 
 **`04_风险热图.png`** — 每个样品在每个指标上处于「符合 / 边缘 / 超限」哪一档，
 一眼看出**哪些样品是真有问题**（多个指标同时亮红）**哪些只是个别指标偏严**。
+
+**`05_成因图/`** — `python plot_origin.py` 产出（在 WSL 里跑，需 wqchartpy）：
+Piper 三线图 / Gibbs 图 / Durov 图 / Stiff 图（逐样品）/ Schoeller 图。
+读的就是 `01_指标计算结果.xlsx`，口径与主流程一致；按矿化度四档自动配色。
 
 > ⚠️ 图件目前是**给趋势判断用的**。正式发表前请按各判别图的**标准底图坐标**重绘
 > （Wilcox 原图的分区边界是斜线，本脚本用了水平分带近似）。
@@ -149,6 +157,19 @@ K_mgL  Na_mgL  Ca_mgL  Mg_mgL  CO3_mgL  HCO3_mgL  Cl_mgL  SO4_mgL  NO3_mgL
 | MH | Mg/(Ca+Mg)×100 | <50 安全，≥50 有害 | Szabolcs & Darab 1964 |
 | TH | (Ca+Mg)×50 → mg/L CaCO₃ | <75 软，75–150 中等，150–300 硬，≥300 极硬 | Durfor & Becker 1964 |
 | EC | 实测（µS/cm, 25℃） | C1<250，C2 250–750，C3 750–2250，C4≥2250 | Richards 1954 |
+
+**综合指数**
+
+| 指标 | 公式 | 分级 | 出处 |
+|---|---|---|---|
+| IWQI | Σ(qi×wi)，q 按 Ayers & Westcot 限值分档线性内插，wi=EC 0.211/Na 0.204/HCO₃ 0.202/Cl 0.194/SAR 0.189 | 85–100 无限制，70–85 低，55–70 中，40–55 高，0–40 严重 | Meireles et al. 2010 |
+
+**饱和指数（SI，估算版）**：方解石 / 白云石 / 石膏，Davies 活度系数（25℃），
+SI = lg(IAP/Ksp)；>0.3 过饱和（结垢）、|SI|≤0.3 平衡、<−0.3 欠饱和（溶解）。
+⚠ 未做络合物与温度校正——WSL 里可用 phreeqpython 交叉验算（`verify_env.py` 已内置实算）。
+
+**离子比值（成因）**：Na/Cl、Mg/Ca、HCO₃/Cl、Ca/SO₄ —— 随 `01` 表直接输出，
+配合 `plot_origin.py` 的 Piper/Gibbs 图做成因解释。
 
 > SARadj 的 pHc 完整算式：pHc = (pK2′−pKc′) + pCa + pAlk，其中
 > pCa = −lg(Ca 的 mol/L 浓度)，pAlk = −lg(碱度 mol/L)，
@@ -196,16 +217,15 @@ sudo apt install -y fonts-wqy-microhei
 按优先级：
 
 1. **离子平衡超标样品的复核与剔除记录**（现在只标出来了，需要人工决定去留）
-2. **水化学成因分析**：Piper 三线图、Gibbs 图、离子比值（Na/Cl、Ca/SO₄、Mg/Ca）、
-   氯碱指数 CAI-1/CAI-2
-3. **饱和指数 SI**（方解石、白云石、石膏）—— 需要额外算，可用 `phreeqpython` 或自己按 Debye-Hückel 算活度
-4. **多指标综合**：IWQI 灌溉水质指数（Meireles 2010 权重），权重可参照 A5 文献
-   用 PCA 对本区数据重新定权——解决"十几个指标结论打架"
-5. **空间分析**：反距离权重或克里金插值 + 交叉验证（在 ArcGIS Pro 里做）
-6. **丰枯水期对比**（如果拿到多期数据）
+2. **饱和指数升级**：现为 Davies 估算版；WSL 里已有 phreeqpython / pygcc（`requirements.txt`），
+   真实数据到手后做一轮交叉验算，正式发表用 PHREEQC 版
+3. **空间分析**：WSL 已装 pykrige / scikit-gstat / gstools（`verify_env.py` 可验证），
+   但样点 <30 个时不要用克里金——先用按等级涂色的分级符号图（ArcGIS/QGIS 里做）
+4. **时空对比**（多期数据到手后）
 
-> 2026-10-03 已完成：12 项传统指标（新增 SARadj / SSP / PS / TH / RSBC / SCAR）。
-> 文献库证据：见《伊犁河文献库核心内容汇编》——IWQI 命中 55 次、Gibbs 14 次、
-> Piper 13 次，是文献里最常用的综合指数与成因图件，对应上面第 2、4 条。
+> 2026-10-03 已完成：12 项传统指标 + **IWQI**（Meireles 2010 原版权重）+
+> **饱和指数估算版** + **离子比值**（Na/Cl、Mg/Ca、HCO₃/Cl、Ca/SO₄）+
+> **成因图**（`plot_origin.py`：Piper/Gibbs/Durov/Stiff/Schoeller，wqchartpy）。
+> 文献库证据：IWQI 命中 55 次、Gibbs 14 次、Piper 13 次、Wilcox 34 次、TDS 39 次。
 
 前四项都可以在这个工具包里扩展，`iqi_core.py` 就是留给你加函数的地方。

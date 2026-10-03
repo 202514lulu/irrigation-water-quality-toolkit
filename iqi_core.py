@@ -32,6 +32,13 @@
 - RSBC         ：Eaton F M. 1950；分级参照 Gupta R D. 1986（<5 适宜 / 5-10 边缘 / >10 不宜）。
 - SCAR         ：Gupta R D. 1986（高矿化度、Mg/Ca>1 时以 SCAR 代替 SAR；数值界与 SAR 一致）。
 - SSP          ：Wilcox L V. 1955（与 Na% 同为五级：20/40/60/80 分档）。
+- IWQI         ：Meireles A C M S, et al. 2010. A new index of water quality and
+                 implications for irrigated agriculture. Nativa/Ciência Rural.
+                 权重（PCA 归一化）：EC 0.211 / Na 0.204 / HCO3 0.202 / Cl 0.194 / SAR 0.189；
+                 q 分档锚点按 Ayers & Westcot 建议限（EC µS/cm、其余 meq/L）。
+                 分类五档：85-100 无限制 / 70-85 低 / 55-70 中 / 40-55 高 / 0-40 严重限制。
+- SI 饱和指数  ：方解石/白云石/石膏，Davies 活度系数（25℃），Ksp=10^-8.48 / 10^-17.09 / 10^-4.58。
+                 ⚠ 估算版：未做络合物与温度校正；WSL 环境可用 phreeqpython 交叉验算。
 """
 
 from __future__ import annotations
@@ -187,6 +194,17 @@ def compute_indices(df_meq: pd.DataFrame) -> pd.DataFrame:
     #   适用：EC > 5 dS/m 且 Mg/Ca > 1 的水——此时 SAR 用 (Ca+Mg) 均值会低估钠害。
     res["SCAR"] = na / np.sqrt(ca)
 
+    # ---- 离子比值（成因分析用，无量纲；分母为 0 时记 NaN 不报错）----
+    def _ratio(a, b):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r = a / b
+        return r.replace([np.inf, -np.inf], np.nan)
+
+    res["Na_Cl"] = _ratio(na, d["Cl_meq"])          # 钠氯比：蒸发浓缩/盐岩溶解指示
+    res["Mg_Ca"] = _ratio(mg, ca)                    # 镁钙比：白云石化/阳离子交换
+    res["HCO3_Cl"] = _ratio(hco3, d["Cl_meq"])      # 重碳酸氯比：硅酸盐风化 vs 蒸发
+    res["Ca_SO4"] = _ratio(ca, d["SO4_meq"])        # 钙硫比：石膏溶解指示
+
     return res
 
 
@@ -310,6 +328,130 @@ def risk_score(grade: pd.DataFrame) -> pd.Series:
 
 
 # --------------------------------------------------------------------------
+# 四b、IWQI 灌溉水质综合指数（Meireles et al. 2010）
+# --------------------------------------------------------------------------
+# 权重（PCA 归一化，原文 Table）：EC 0.211 / Na 0.204 / HCO3 0.202 / Cl 0.194 / SAR 0.189
+_IWQI_W = {"EC": 0.211, "Na": 0.204, "HCO3": 0.202, "Cl": 0.194, "SAR": 0.189}
+
+
+def _q_band(x, bands):
+    """Meireles q 函数：按档位表分段线性插值。
+
+    bands = [(x_lo, x_hi, q_hi, q_lo), ...] —— x 从 x_lo 升到 x_hi，q 从 q_hi 降到 q_lo。
+    低于第一档下限 → 取首档 q_lo（0–35 档的顶值，与原文「落入 0–35 档」一致）；
+    高于末档上限 → 沿末档斜率外推并截 0。
+    """
+    x = np.asarray(x, dtype=float)
+    q = np.full(x.shape, np.nan)
+    for x_lo, x_hi, q_hi, q_lo in bands:
+        inside = (x >= x_lo) & (x < x_hi)
+        q = np.where(inside, q_hi - (x - x_lo) * (q_hi - q_lo) / (x_hi - x_lo), q)
+    first_lo = bands[0][0]
+    q = np.where(x < first_lo, bands[0][3], q)          # 低于量程下限 → 0–35 档顶值
+    last = bands[-1]
+    q = np.where(x >= last[1],
+                 np.clip(last[3] - (x - last[1]) * (last[3] - last[2]) / (last[1] - last[0]), 0, None),
+                 q)
+    return q
+
+
+# 各参数的 q 档位锚点（Meireles 2010 Table 1；EC µS/cm，其余 meq/L）
+_Q_BANDS = {
+    "EC":   [(200, 750, 100, 85), (750, 1500, 85, 60), (1500, 3000, 60, 35)],
+    "SAR":  [(2, 3, 100, 85), (3, 6, 85, 60), (6, 12, 60, 35)],
+    "Na":   [(2, 3, 100, 85), (3, 6, 85, 60), (6, 9, 60, 35)],
+    "Cl":   [(1, 4, 100, 85), (4, 7, 85, 60), (7, 10, 60, 35)],
+    "HCO3": [(1, 1.5, 100, 85), (1.5, 4.5, 85, 60), (4.5, 8.5, 60, 35)],
+}
+
+# Na/Cl/HCO3/SAR 的输入浓度需要 meq/L —— 从 compute_indices 的列里取（见 compute_iwqi）
+
+
+def compute_iwqi(df_meq: pd.DataFrame, ec_uscm: pd.Series | None,
+                 idx: pd.DataFrame) -> pd.DataFrame:
+    """计算 IWQI 及其 5 个分项 q 值。
+
+    ec_uscm：电导率 µS/cm（25℃）。None 时 IWQI 记 NaN（无法给 EC 分档）。
+    返回列：q_EC / q_SAR / q_Na / q_Cl / q_HCO3 / IWQI / IWQI_等级。
+    """
+    out = pd.DataFrame(index=df_meq.index)
+    values = {"EC": pd.to_numeric(ec_uscm, errors="coerce") if ec_uscm is not None else None,
+              "SAR": idx["SAR"], "Na": df_meq["Na_meq"],
+              "Cl": df_meq["Cl_meq"], "HCO3": df_meq["HCO3_meq"]}
+
+    iwqi = pd.Series(0.0, index=df_meq.index)
+    any_missing = pd.Series(False, index=df_meq.index)
+    for name, series in values.items():
+        q = _q_band(series, _Q_BANDS[name]) if series is not None else np.nan
+        q = pd.Series(q, index=df_meq.index)
+        out[f"q_{name}"] = q
+        any_missing |= q.isna()
+        iwqi = iwqi + q.fillna(0) * _IWQI_W[name]
+    if ec_uscm is None:
+        iwqi = pd.Series(np.nan, index=df_meq.index)
+    iwqi[any_missing] = np.nan
+    out["IWQI"] = iwqi
+    out["IWQI_等级"] = pd.cut(
+        out["IWQI"], bins=[-np.inf, 40, 55, 70, 85, np.inf],
+        labels=["SR 严重限制", "HR 高限制", "MR 中度限制", "LR 低限制", "NR 无限制"],
+    )
+    return out
+
+
+# --------------------------------------------------------------------------
+# 四c、饱和指数 SI（方解石 / 白云石 / 石膏）—— 估算版
+# --------------------------------------------------------------------------
+# Davies 活度系数（25℃，A=0.509）；Ksp：方解石 10^-8.48、白云石 10^-17.09、石膏 10^-4.58
+# ⚠ 未做络合物（CaCO3^0、CaSO4^0 等）与温度校正；正式发表可用 phreeqpython 交叉验算。
+_DAVIES_A = 0.509
+_KSP = {"方解石": -8.48, "白云石": -17.09, "石膏": -4.58}
+
+
+def _davies_gamma(z: float, ionic_strength):
+    """Davies 方程：log γ = −A z² [ √I/(1+√I) − 0.3 I ]"""
+    sq = np.sqrt(ionic_strength)
+    return 10 ** (-_DAVIES_A * z * z * (sq / (1 + sq) - 0.3 * ionic_strength))
+
+
+def saturation_indices(df_meq: pd.DataFrame) -> pd.DataFrame:
+    """由 meq/L 浓度估算矿物饱和指数（25℃）。
+
+    SI = lg(IAP/Ksp)：SI > 0.3 过饱和（易沉淀结垢），|SI| ≤ 0.3 近似平衡，
+    SI < −0.3 欠饱和（矿物倾向于溶解）。
+    需要游离 CO3 —— 全部为 0 的样品白云石/方解石 SI 记 NaN（无法估）。
+    """
+    mol = {}
+    for k in CATIONS + ANIONS:            # 只用实际存在的 _meq 列（NO3 可能没给）
+        col = f"{k}_meq"
+        if col in df_meq.columns and df_meq[col].notna().any():
+            mol[k] = df_meq[col] / (1000.0 * CHARGE[k])
+    is_ = 0.5 * sum(mol[i] * CHARGE[i] ** 2 for i in mol)
+
+    g1 = _davies_gamma(1, is_)
+    g2 = _davies_gamma(2, is_)
+    iap_calcite = mol["Ca"] * g2 * mol["CO3"] * g2
+    iap_dolo = iap_calcite * mol["Mg"] * g2 * mol["CO3"] * g2
+    iap_gypsum = mol["Ca"] * g2 * mol["SO4"] * g2
+
+    out = pd.DataFrame(index=df_meq.index)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out["SI_方解石"] = np.log10(iap_calcite) - _KSP["方解石"]
+        out["SI_白云石"] = np.log10(iap_dolo) - _KSP["白云石"]
+        out["SI_石膏"] = np.log10(iap_gypsum) - _KSP["石膏"]
+    for c in ("SI_方解石", "SI_白云石", "SI_石膏"):   # CO3/SO4=0 时 log10(0)=-inf → 记 NaN
+        out[c] = out[c].replace([np.inf, -np.inf], np.nan)
+
+    def _judge(si):
+        return pd.cut(si, bins=[-np.inf, -0.3, 0.3, np.inf],
+                      labels=["欠饱和(溶解)", "近似平衡", "过饱和(沉淀)"])
+
+    for c in ("SI_方解石", "SI_白云石", "SI_石膏"):
+        out[f"{c}_判定"] = _judge(out[c])
+    out["离子强度_I"] = is_
+    return out
+
+
+# --------------------------------------------------------------------------
 # 五、一步到位：从原始 mg/L 表算出全部结果
 # --------------------------------------------------------------------------
 def run_all(df_raw: pd.DataFrame, ec_col: str | None = "EC_uScm",
@@ -335,7 +477,11 @@ def run_all(df_raw: pd.DataFrame, ec_col: str | None = "EC_uScm",
     grade = classify(idx, ec)
     score = risk_score(grade)
 
-    summary = pd.concat([idx, grade,
+    # IWQI（需要 EC；没有则全 NaN）与 饱和指数
+    iwqi = compute_iwqi(df_meq, ec, idx)
+    sat = saturation_indices(df_meq)
+
+    summary = pd.concat([idx, grade, iwqi, sat,
                          bal[["阳离子合计_meq", "阴离子合计_meq", "IBE_pct"]]],
                         axis=1)
     summary["风险分"] = score
@@ -348,4 +494,5 @@ def run_all(df_raw: pd.DataFrame, ec_col: str | None = "EC_uScm",
                       summary.reset_index(drop=True)], axis=1)
 
     return {"full": full, "balance": bal, "indices": idx,
-            "grades": grade, "summary": summary}
+            "grades": grade, "summary": summary,
+            "iwqi": iwqi, "saturation": sat}

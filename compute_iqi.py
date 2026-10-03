@@ -7,15 +7,25 @@
     python compute_iqi.py 某文件.xlsx         # 指定文件
     python compute_iqi.py --demo             # 用模拟数据跑通流程（没有数据也能试）
 
-输出目录 out/
-    01_指标计算结果.xlsx      全部中间量与指标、等级
+输出目录（默认 out/，可用环境变量或命令行参数覆盖）
+    01_指标计算结果.xlsx      全部中间量与指标、等级、IWQI、饱和指数
     02_离子平衡校核.xlsx      单独一张，附超标清单
     03_判别图.png             USSL / Wilcox / Doneen 三联图
     04_风险热图.png           各样品 × 各指标的适宜性等级
+
+改输出目录的三种方式（优先级从低到高）
+----------------------------------------
+1. 不改代码：直接设环境变量
+       export IQI_OUT_DIR="/mnt/h/伊犁河流域.../工具包输出"   # WSL
+       set IQI_OUT_DIR=H:\伊犁河流域...\工具包输出            # Windows
+2. 命令行临时指定：
+       python compute_iqi.py --out "输出目录"
+成因图另算：python plot_origin.py（Piper/Gibbs/Durov/Stiff/Schoeller，需 wqchartpy）
 """
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +33,38 @@ import numpy as np
 import pandas as pd
 
 import iqi_core as core
+
+# --------------------------------------------------------------------------
+# 结果输出目录
+# --------------------------------------------------------------------------
+# 本项目约定：结果统一出到 H 盘的项目文件夹里，方便直接在 Windows 里打开。
+# 按运行平台自动选默认值；目标不可写（H 盘未挂载等）时回退到脚本同级 out/。
+DEFAULT_OUT_DIR = ("/mnt/h/伊犁河流域地下水灌溉适宜性评价及盐分风险识别/工具包输出"
+                   if os.name != "nt" else
+                   "H:/伊犁河流域地下水灌溉适宜性评价及盐分风险识别/工具包输出")
+FALLBACK_OUT_DIR = "out"
+
+
+def resolve_out_dir(cli_value: str | None = None) -> Path:
+    """确定输出目录，优先级：--out 参数 > 环境变量 IQI_OUT_DIR > DEFAULT_OUT_DIR。
+
+    目标目录不可写（如 H 盘未挂载）时自动回退到脚本同级 out/，并打印提示。
+    """
+    candidates = [cli_value, os.environ.get("IQI_OUT_DIR"), DEFAULT_OUT_DIR]
+    for cand in candidates:
+        if not cand:
+            continue
+        p = Path(cand).expanduser()
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        except OSError as exc:
+            print(f"[提示] 输出目录不可用，跳过：{p}  ({exc})")
+    p = Path(FALLBACK_OUT_DIR)
+    p.mkdir(parents=True, exist_ok=True)
+    print(f"[提示] 已回退到本地目录：{p.resolve()}")
+    return p
+
 
 # --------------------------------------------------------------------------
 # 中文字体：自动在多个候选位置里找第一个可用的
@@ -299,10 +341,24 @@ def check_columns(df: pd.DataFrame) -> list[str]:
 def main() -> int:
     args = [a for a in sys.argv[1:]]
     demo = "--demo" in args
-    args = [a for a in args if not a.startswith("--")]
 
-    out_dir = Path("out")
-    out_dir.mkdir(exist_ok=True)
+    # 解析 --out <目录>（可选）
+    out_arg = None
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--out" and i + 1 < len(args):
+            out_arg, i = args[i + 1], i + 2
+            continue
+        if a.startswith("--out="):
+            out_arg, i = a.split("=", 1)[1], i + 1
+            continue
+        rest.append(a)
+        i += 1
+    args = [a for a in rest if not a.startswith("--")]
+
+    out_dir = resolve_out_dir(out_arg)
 
     if demo:
         print("== 演示模式：使用模拟数据 ==")
@@ -390,7 +446,9 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         print(f"[出图失败] {e}\n计算结果已正常写出，不影响数据部分。")
 
-    print("完成。去 out/ 目录看结果。")
+    print("完成。去输出目录看结果。")
+    print("→ 成因图（Piper/Gibbs/Durov/Stiff/Schoeller）：python plot_origin.py"
+          "   （需 wqchartpy，见 requirements.txt）")
     return 0
 
 
