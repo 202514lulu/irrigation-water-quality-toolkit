@@ -1,7 +1,11 @@
 """灌溉水质指标计算核心库
 
 用途：伊犁河流域地下水灌溉适宜性评价中，由常规水化学数据计算
-      SAR / Na% / RSC / KR / PI / MH 等指标并分级。
+      12 项指标并分级——
+      钠害组：SAR / SARadj / Na% / SSP
+      渗透组：PI / PS
+      碱害组：RSC / RSBC
+      其他  ：KR / SCAR / MH(MAR) / TH
 
 约定
 ----
@@ -16,9 +20,18 @@
 - Na%          ：Wilcox L V. Classification and Use of Irrigation Waters.
                  USDA Circular 969, 1955.
 - RSC          ：Eaton F M. Soil Science, 1950, 69(2): 123-133.
+- SARadj       ：Eaton F M. 1950（pHc 校正式）；Ayers R S, Westcot D W.
+                 Water Quality for Agriculture. FAO Irrig & Drain Paper 29, 1985
+                 （adj.SAR = SAR × [1 + (8.4 − pHc)]，pHc 查表值取 FAO 29 Table 25,
+                 Nakayama 1982）。
 - KR           ：Kelly W P. 1940 / 1963.
 - PI           ：Doneen L D. Notes on Water Quality in Agriculture. 1964.
+- PS           ：Doneen L D. 1964（PS = Cl + ½SO₄）。
 - MH (MAR)     ：Szabolcs I, Darab C. 1964.
+- TH           ：Durfor C N, Becker E. 1964（<75 软 / 75-150 中 / 150-300 硬 / >300 极硬）。
+- RSBC         ：Eaton F M. 1950；分级参照 Gupta R D. 1986（<5 适宜 / 5-10 边缘 / >10 不宜）。
+- SCAR         ：Gupta R D. 1986（高矿化度、Mg/Ca>1 时以 SCAR 代替 SAR；数值界与 SAR 一致）。
+- SSP          ：Wilcox L V. 1955（与 Na% 同为五级：20/40/60/80 分档）。
 """
 
 from __future__ import annotations
@@ -108,6 +121,16 @@ def ion_balance(df_meq: pd.DataFrame) -> pd.DataFrame:
 # --------------------------------------------------------------------------
 # 三、指标计算
 # --------------------------------------------------------------------------
+# SARadj 用：pK2'−pKc' 查表（FAO 29 号 Table 25，Nakayama 1982）。
+# 自变量 = (Ca+Mg+Na) 合计 meq/L；表值经线性插值后使用。
+_PK2PKC_X = np.array([0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.75,
+                      1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0,
+                      10.0, 12.5, 15.0, 20.0, 30.0, 50.0, 80.0])
+_PK2PKC_Y = np.array([2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.1, 2.1,
+                      2.1, 2.1, 2.1, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.3,
+                      2.3, 2.3, 2.3, 2.4, 2.4, 2.5, 2.5])
+
+
 def compute_indices(df_meq: pd.DataFrame) -> pd.DataFrame:
     """计算灌溉水质指标。输入必须是已换算为 meq/L 的表。"""
     d = df_meq
@@ -135,8 +158,34 @@ def compute_indices(df_meq: pd.DataFrame) -> pd.DataFrame:
     # MH (镁危害) = Mg/(Ca+Mg) × 100
     res["MH"] = mg / (ca + mg) * 100
 
-    # SSP = Na/(Ca+Mg+Na) × 100   （备用指标，与 Na% 略有差别）
+    # SSP = Na/(Ca+Mg+Na) × 100
     res["SSP"] = na / (ca + mg + na) * 100
+
+    # SARadj（调整钠吸附比）= SAR × [1 + (8.4 − pHc)]
+    #   pHc = (pK2'−pKc') + pCa + pAlk（FAO 29 号 Table 25 / Nakayama 1982）
+    #   pCa  = −lg(Ca 的 mol/L 浓度)   = −lg(Ca_meq / 2000)
+    #   pAlk = −lg(碱度 mol/L：HCO₃ + ½CO₃) = −lg((HCO₃_meq + CO₃_meq/2) / 1000)
+    #   pK2'−pKc' 由 (Ca+Mg+Na) 合计 meq/L 查表（上表线性插值）
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pk2_pkc = pd.Series(np.interp(na + ca + mg, _PK2PKC_X, _PK2PKC_Y),
+                            index=d.index)
+        p_ca = -np.log10(ca / 2000.0)
+        p_alk = -np.log10((hco3 + co3 / 2) / 1000.0)
+        phc = pk2_pkc + p_ca + p_alk
+        res["SARadj"] = (res["SAR"] * (1 + (8.4 - phc))).clip(lower=0)
+
+    # PS（潜在盐度，Doneen 1964）= Cl + ½SO₄    （meq/L）
+    res["PS"] = d["Cl_meq"] + d["SO4_meq"] / 2
+
+    # TH（总硬度）= (Ca + Mg) × 50 → mg/L CaCO₃   （meq/L × 50 = mg/L CaCO₃）
+    res["TH"] = (ca + mg) * 50
+
+    # RSBC（残余碳酸氢钠，Eaton 1950）= HCO₃ − Ca   （meq/L）
+    res["RSBC"] = hco3 - ca
+
+    # SCAR（钠钙活度比，Gupta 1986）= Na / √Ca   （meq/L）
+    #   适用：EC > 5 dS/m 且 Mg/Ca > 1 的水——此时 SAR 用 (Ca+Mg) 均值会低估钠害。
+    res["SCAR"] = na / np.sqrt(ca)
 
     return res
 
@@ -194,18 +243,60 @@ def classify(idx: pd.DataFrame, ec_uscm: pd.Series | None = None) -> pd.DataFram
         labels=["安全", "有害"], right=False,
     )
 
+    # --- SARadj（调整钠吸附比，Eaton 1950；数值界与 SAR 一致）
+    g["SARadj_等级"] = pd.cut(
+        idx["SARadj"], bins=[-np.inf, 10, 18, 26, np.inf],
+        labels=["S1 低", "S2 中", "S3 高", "S4 极高"], right=False,
+    )
+
+    # --- SSP（可溶钠百分数，Wilcox 1955 五级，与 Na% 一致）
+    g["SSP_等级"] = pd.cut(
+        idx["SSP"], bins=[-np.inf, 20, 40, 60, 80, np.inf],
+        labels=["优良", "良好", "允许", "可疑", "不宜"], right=False,
+    )
+
+    # --- PS（潜在盐度，Doneen 1964）
+    g["PS_等级"] = pd.cut(
+        idx["PS"], bins=[-np.inf, 3, 15, np.inf],
+        labels=["低盐 好", "中盐 边缘", "高盐 不宜"], right=False,
+    )
+
+    # --- TH（总硬度，Durfor & Becker 1964；A5 文献：>300 极硬）
+    g["TH_等级"] = pd.cut(
+        idx["TH"], bins=[-np.inf, 75, 150, 300, np.inf],
+        labels=["软", "中等", "硬", "极硬"], right=False,
+    )
+
+    # --- RSBC（残余碳酸氢钠，Eaton 1950；分级参照 Gupta 1986）
+    g["RSBC_等级"] = pd.cut(
+        idx["RSBC"], bins=[-np.inf, 5, 10, np.inf],
+        labels=["适宜", "边缘", "不宜"], right=False,
+    )
+
+    # --- SCAR（钠钙活度比，Gupta 1986；数值界与 SAR 一致）
+    g["SCAR_等级"] = pd.cut(
+        idx["SCAR"], bins=[-np.inf, 10, 18, 26, np.inf],
+        labels=["S1 低", "S2 中", "S3 高", "S4 极高"], right=False,
+    )
+
     return g
 
 
 # 每个指标的"风险权重"：2=不宜 / 1=边缘 / 0=良好。用于快速统计风险样品数。
 RISK_LEVEL = {
     "SAR_等级":  {"S3 高": 1, "S4 极高": 2},
+    "SARadj_等级": {"S3 高": 1, "S4 极高": 2},
     "EC_等级":   {"C3 高": 1, "C4 极高": 2},
     "Na_pct_等级": {"可疑": 1, "不宜": 2},
+    "SSP_等级":  {"可疑": 1, "不宜": 2},
     "RSC_等级":  {"边缘": 1, "不宜": 2},
+    "RSBC_等级": {"边缘": 1, "不宜": 2},
     "KR_等级":   {"不适宜": 2},
+    "SCAR_等级": {"S3 高": 1, "S4 极高": 2},
     "PI_等级":   {"Class II 良好": 1, "Class III 不适宜": 2},
+    "PS_等级":   {"中盐 边缘": 1, "高盐 不宜": 2},
     "MH_等级":   {"有害": 2},
+    "TH_等级":   {"硬": 1, "极硬": 2},
 }
 
 
