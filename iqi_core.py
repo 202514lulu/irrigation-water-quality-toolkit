@@ -34,7 +34,9 @@
 - SSP          ：Wilcox L V. 1955（与 Na% 同为五级：20/40/60/80 分档）。
 - IWQI         ：Meireles A C M S, et al. 2010. A new index of water quality and
                  implications for irrigated agriculture. Nativa/Ciência Rural.
-                 权重（PCA 归一化）：EC 0.211 / Na 0.204 / HCO3 0.202 / Cl 0.194 / SAR 0.189；
+                 权重（Meireles 默认，经 A5 原文 Table 5 核对）：
+                 EC 0.211 / SAR 0.204 / Na 0.202 / Cl 0.194 / HCO3 0.189；
+                 ⚠ 换区应改用 PCA 第一主成分载荷归一化重算，不要照抄这组通用值。
                  q 分档锚点按 Ayers & Westcot 建议限（EC µS/cm、其余 meq/L）。
                  分类五档：85-100 无限制 / 70-85 低 / 55-70 中 / 40-55 高 / 0-40 严重限制。
 - SI 饱和指数  ：方解石/白云石/石膏，Davies 活度系数（25℃），Ksp=10^-8.48 / 10^-17.09 / 10^-4.58。
@@ -330,8 +332,13 @@ def risk_score(grade: pd.DataFrame) -> pd.Series:
 # --------------------------------------------------------------------------
 # 四b、IWQI 灌溉水质综合指数（Meireles et al. 2010）
 # --------------------------------------------------------------------------
-# 权重（PCA 归一化，原文 Table）：EC 0.211 / Na 0.204 / HCO3 0.202 / Cl 0.194 / SAR 0.189
-_IWQI_W = {"EC": 0.211, "Na": 0.204, "HCO3": 0.202, "Cl": 0.194, "SAR": 0.189}
+# 权重（Meireles 2010 默认值，经 A5/Lazaar 2026 原文 Table 5 核对）：
+#     EC 0.211 / SAR 0.204 / Na 0.202 / Cl 0.194 / HCO3 0.189
+# ⚠️ 常见资料会把 SAR/Na 与 HCO3/Cl 的位置写反，此处以 A5 原文 Table 5 为准。
+# ⚠️ 这是通用权重，换区应重算：
+#     Wi = |loading(i, PC1)| / Σ|loading(i, PC1)|
+#     A5 用该法得EC 0.243 / Na 0.240 / Cl 0.239 / SAR 0.190 / HCO3 0.088
+_IWQI_W = {"EC": 0.211, "SAR": 0.204, "Na": 0.202, "Cl": 0.194, "HCO3": 0.189}
 
 
 def _q_band(x, bands):
