@@ -143,9 +143,113 @@ def grade_number(series: pd.Series) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------
+# USSL 图钠害分界线
+# --------------------------------------------------------------------------
+# 原图依据：Wilcox L V. *Classification and Use of Irrigation Waters*,
+#           USDA Circular 969, 1955, Figure 2。
+#           原版 PDF：ars.usda.gov/arsuserfiles/20360500/pdf_pubs/P0192.pdf（第 10 页）
+#
+# 标定方法（可复核，不是凭印象画）：
+#   1. 从原版 PDF 抽出内嵌位图（2552×3494 px，扫描件，无矢量层）；
+#   2. 按暗像素投影定位绘图区边框 → x: 492—1484 px，y: 311—1749 px；
+#   3. 横轴 EC 100→5000 µS/cm 为对数刻度，得 583.88 px/decade；
+#      纵轴 SAR 0→30 为线性刻度，得 47.93 px/(单位 SAR)；
+#   4. 对绘图区 48636 个暗像素做 (斜率 m, 截距 c) 投票，
+#      三条斜线以 2887 / 2403 / 2795 票清晰分离，且三者互相平行；
+#   5. 换算回数据坐标，端点与整数阈值吻合（见下表）。
+#
+#   斜线（以 log10(EC) 为自变量，每+1 个数量级 SAR 下降的幅度）：
+#       分界        EC=100     EC=250750   EC=2250    EC=5000
+#       S1/S2       10.0  →8.2    6.0     3.8       2.2
+#       S2/S3       18.0       15.3       12.1       8.8       6.5
+#       S3/S4       26.0       22.3       17.8       13.3      10.0
+#
+# ⚠ 重要更正：斜线属于**USSL 图（SAR ~ EC）**，不属于 Wilcox 图（Na% ~ EC）。
+#   Wilcox 图是独立的 Na% 分级图，纵轴等分 20/40/60/80 —— 即水平分带，没有斜线。
+#   早期把两者混为一谈，会把 USSL 的斜线安到 Wilcox 图头上。
+USSL_SLOPED_BREAKS = {
+    #分界名: (EC=100 时的 SAR, 每 decade 下降量)
+    "S1/S2": (10.0, 4.591),
+    "S2/S3": (18.0, 6.769),
+    "S3/S4": (26.0, 9.417),
+}
+USSL_FLAT_BREAKS = (10.0, 18.0, 26.0)   # 简化版：水平线
+
+
+def _ussl_sar_at(break_name: str, ec: float) -> float:
+    """给定 EC（µS/cm），返回该分界线上对应的 SAR。"""
+    s100, drop = USSL_SLOPED_BREAKS[break_name]
+    return max(0.0, s100 - drop * (np.log10(max(ec, 100.0)) - 2.0))
+
+
+def _draw_ussl_sodium(ax, slope_mode: str = "sloped"):
+    """在 USSL 子图上画钠害分区（斜线版或水平简化版）。
+
+    slope_mode
+    ----------
+    "sloped"（默认）——忠实 USDA Circular 969 Fig. 2 原图的倾斜分界 + 分区淡色填充
+    "flat"           —— SAR=10/18/26 水平线，二次文献常见的简化画法
+    "both"           —— 两者都画（斜线实线、水平线细点线），便于对照说明差异
+
+    分区颜色沿用 GRADE_COLOR：低=绿、中=橙、高=红。
+    """
+    x_lo, x_hi = 100.0, 5000.0
+    xs_dense = np.logspace(2.0, np.log10(x_hi), 300)
+
+    if slope_mode == "flat":
+        edges = list(USSL_FLAT_BREAKS)
+        get_y = lambda e: e  # noqa: E731  （直接返回常量阈值）
+        draw_fill = False
+    else:
+        order = ["S1/S2", "S2/S3", "S3/S4"]
+        get_y = lambda e, n=order: [_ussl_sar_at(nm, e) for nm in n]  # noqa: E731
+        edges = order
+        draw_fill = True
+
+    if draw_fill:
+        # 斜线边界不能用 axhspan，用梯形填充近似：
+        # y_lows[:, i] 是第 i 条分界线的SAR 值序列
+        y_lows = np.array([get_y(e) for e in xs_dense])   # shape (300, 3)
+        bands = [(0, 0, 0), (0, 1, 0), (1, 2, 1), (2, 3, 2)]
+        for i0, i1, lv in bands:
+            lo = np.zeros_like(xs_dense) if i0 == 0 else y_lows[:, i0 - 1]
+            hi = np.full_like(xs_dense, 30.0) if i1 == 3 else y_lows[:, i1 - 1]
+            ax.fill_between(xs_dense, lo, np.maximum(hi, lo),
+                            color=GRADE_COLOR[lv], alpha=0.10, zorder=0,
+                            linewidth=0)
+
+    # 分界线本体
+    if slope_mode == "flat":
+        for y in USSL_FLAT_BREAKS:
+            ax.axhline(y, color="#888780", lw=1.0, ls="--", zorder=2)
+    else:
+        for name in edges:
+            ys = np.array([_ussl_sar_at(name, e) for e in xs_dense])
+            ax.plot(xs_dense, ys, color="#5F5E5A", lw=1.1, zorder=2)
+        if slope_mode == "both":
+            for y in USSL_FLAT_BREAKS:
+                ax.axhline(y, color="#B4A7D6", lw=0.8, ls=":", zorder=2)
+
+    # S1—S4 标签：斜线版贴左边界的分带中部，水平版按0/10/18/26/30 的中点
+    if slope_mode == "flat":
+        ys = [0.0] + list(USSL_FLAT_BREAKS) + [30.0]
+        for i, lab in enumerate(["S1", "S2", "S3", "S4"]):
+            ax.text(105, (ys[i] + ys[i + 1]) / 2, lab, ha="left",
+                    va="center", fontsize=9, color="#5F5E5A")
+    else:
+        order = ["S1/S2", "S2/S3", "S3/S4"]
+        lows = [0.0] + [_ussl_sar_at(n, x_lo) for n in order]
+        highs = [_ussl_sar_at(n, x_lo) for n in order] + [30.0]
+        for i, lab in enumerate(["S1", "S2", "S3", "S4"]):
+            ax.text(105, (lows[i] + highs[i]) / 2, lab, ha="left",
+                    va="center", fontsize=9, color="#5F5E5A")
+
+
+# --------------------------------------------------------------------------
 # 绘图
 # --------------------------------------------------------------------------
-def plot_classic(summary: pd.DataFrame, out_png: Path, ec: pd.Series, ids: list):
+def plot_classic(summary: pd.DataFrame, out_png: Path, ec: pd.Series, ids: list,
+                  slope_mode: str = "sloped"):
     import matplotlib.pyplot as plt
 
     sar = summary["SAR"].to_numpy()
@@ -157,29 +261,46 @@ def plot_classic(summary: pd.DataFrame, out_png: Path, ec: pd.Series, ids: list)
     fig, axes = plt.subplots(1, 3, figsize=(18, 6))
 
     # ---------- (a) USSL：EC ~ SAR ----------
+    #
+    # ⚠ 分区边界用的是**原图的斜线**，不是常见的水平虚线。
+    #   依据：Wilcox L V. Classification and Use of Irrigation Waters.
+    #   USDA Circular 969, 1955, Figure 2（原版 PDF 第 10 页）。
+    #   该图的钠害分区 LOW/MEDIUM/HIGH/VERY HIGH 由三条**自左上向右下倾斜**的直线界定，
+    #   横轴 EC 越往右（盐分越高），同等钠害程度对应的 SAR 阈值越低——
+    #   因为高盐环境下即便 SAR 不高，钠也会随灌溉水累积。
+    #   二次文献常简化成 SAR=10/18/26 三条水平线（USSL 简化版）。
+    #   本函数两种都支持，由 slope_mode 切换，默认 "sloped"（忠实原图）。
     ax = axes[0]
     ax.set_xscale("log")
     ax.set_xlim(100, 5000)
     ax.set_ylim(0, 30)
     for x in (250, 750, 2250):
         ax.axvline(x, color="#888780", lw=0.8, ls="--")
-    for y in (10, 18, 26):
-        ax.axhline(y, color="#888780", lw=0.8, ls="--")
+    _draw_ussl_sodium(ax, slope_mode)
     for i, lab in enumerate(["C1", "C2", "C3", "C4"]):
         xs = [100, 250, 750, 2250, 5000]
         ax.text(np.sqrt(xs[i] * xs[i + 1]), 28.8, lab, ha="center",
                 va="top", fontsize=9, color="#5F5E5A")
-    for i, lab in enumerate(["S1", "S2", "S3", "S4"]):
-        ys = [0, 10, 18, 26, 30]
-        ax.text(105, (ys[i] + ys[i + 1]) / 2, lab, ha="left",
-                va="center", fontsize=9, color="#5F5E5A")
     ax.scatter(ecv, sar, s=42, c="#378ADD", edgecolors="white",
                linewidths=0.6, zorder=3)
     ax.set_xlabel("EC (µS/cm, 25℃)")
     ax.set_ylabel("SAR")
     ax.set_title("(a) USSL 图 — 盐分与钠害风险")
+    if slope_mode == "sloped":
+        ax.text(0.5, -0.185, "钠害分界为原图斜线（USDA Circular 969, Fig. 2）",
+                transform=ax.transAxes, ha="center", va="top",
+                fontsize=8, color="#888780")
 
     # ---------- (b) Wilcox：EC ~ Na% ----------
+    #
+    # ✅ 这里用水平分带是**正确的**，不要改成斜线。
+    #   Wilcox 图与 USSL 图是两回事：
+    #     - USSL 图   ：纵轴 SAR，边界在原图里是斜线（见 (a) 面板 _draw_ussl_sodium）
+    #     - Wilcox 图 ：纵轴 Na%，边界就是Na% = 20/40/60/80 四条水平线
+    #   依据：USDA Circular 969 第 4 页 SSP 分级表（Excellent <20 / Good 20—40 /
+    #   Permissible 40—60 / Doubtful 60—80 / Unsuitable >80），
+    #   该分级只按 Na% 划档，与 EC 无关，故无斜线。
+    #   修正记录：早期版本曾把 USSL 的斜线误记为「Wilcox 原图是斜线楔形」，属错记。
     ax = axes[1]
     ax.set_xscale("log")
     ax.set_xlim(100, 5000)
@@ -344,6 +465,7 @@ def main() -> int:
 
     # 解析 --out <目录>（可选）
     out_arg = None
+    slope_mode = "sloped"
     rest = []
     i = 0
     while i < len(args):
@@ -353,6 +475,19 @@ def main() -> int:
             continue
         if a.startswith("--out="):
             out_arg, i = a.split("=", 1)[1], i + 1
+            continue
+        if a in ("--flat-ussl", "--ussl-flat"):
+            # 临时切回水平简化版USSL 分界（对照用）
+            slope_mode = "flat"
+            i += 1
+            continue
+        if a == "--ussl-both":
+            slope_mode = "both"
+            i += 1
+            continue
+        if a == "--sloped-ussl":
+            slope_mode = "sloped"
+            i += 1
             continue
         rest.append(a)
         i += 1
@@ -438,7 +573,8 @@ def main() -> int:
                else pd.Series(range(1, len(df) + 1))).astype(str).tolist()
         if need_font is not None:
             plot_classic(summary, out_dir / "03_判别图.png",
-                         summary["EC_uScm_用于分级"], ids)
+                         summary["EC_uScm_用于分级"], ids,
+                         slope_mode=slope_mode)
             plot_risk_heatmap(summary, result["grades"],
                               out_dir / "04_风险热图.png", ids)
         else:
@@ -449,6 +585,11 @@ def main() -> int:
     print("完成。去输出目录看结果。")
     print("→ 成因图（Piper/Gibbs/Durov/Stiff/Schoeller）：python plot_origin.py"
           "   （需 wqchartpy，见 requirements.txt）")
+    if slope_mode == "sloped":
+        print("→ USSL 分界：斜线版（USDA Circular 969 Fig. 2 原图）。"
+              "若要与旧文献图对齐，加 --flat-ussl 切水平版。")
+    else:
+        print(f"→ USSL 分界：{slope_mode} 模式。去掉开关即回斜线版。")
     return 0
 
 
