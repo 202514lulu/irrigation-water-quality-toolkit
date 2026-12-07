@@ -16,6 +16,7 @@ bash setup.sh                  # ① 建 venv、装 pandas/matplotlib/openpyxl�
 source .venv/bin/activate      # ② 激活环境（每开一个新终端都要做一次）
 python make_template.py        #    生成《灌溉水质数据需求表.xlsx》→ 发给导师要数据
 python compute_iqi.py --demo   # ③ 用模拟数据先跑一遍，看看图长什么样
+python -m unittest test_iwqi.py -v  # ④ 可选：运行 11 项 IWQI 与指标核心回归测试
 ```
 
 拿到真实数据后：
@@ -42,10 +43,11 @@ ili_groundwater/
 ├── setup.sh                  环境准备（只需跑一次）
 ├── requirements.txt          依赖清单（含 WSL 实测备注）
 ├── verify_env.py             环境自检：逐包导入 + 实算验证
+├── test_iwqi.py              单元测试：IWQI 赋分/端点/边界与核心指标回归测试（11 项）
 ├── make_template.py          生成数据需求表 → 发给数据提供方
-├── iqi_core.py               计算核心：单位换算 / 离子平衡 / 12 项指标 / IWQI / 饱和指数 / 分级
+├── iqi_core.py               计算核心：列名兼容 / 单位换算 / CBE 与干残渣校核 / 12 项指标 / IWQI / 成因系数与饱和指数 / 农艺与冲突诊断
 ├── compute_iqi.py            主流程：读表 → 算 → 写 Excel → 出图
-├── plot_origin.py            成因图：Piper / Gibbs / Durov / Stiff / Schoeller（需 wqchartpy）
+├── plot_origin.py            成因图：离子比值六联图 + Gaillardet 端元图（内置必出）及 Piper/Gibbs/Durov/Stiff/Schoeller（需 wqchartpy）
 ├── 灌溉水质数据需求表.xlsx     直接发给导师的那张表
 ├── data/                     ← 把真实数据放这里（xlsx 或 csv 都行）
 └── out/                      ← 结果输出
@@ -53,7 +55,7 @@ ili_groundwater/
     ├── 02_离子平衡校核.xlsx
     ├── 03_判别图.png          USSL / Wilcox / Doneen 三联图
     ├── 04_风险热图.png        样品 × 指标的适宜性矩阵
-    └── 05_成因图/             plot_origin.py 产出（Piper 等 5 种）
+    └── 05_成因图/             plot_origin.py 产出（06_离子比值六联图、07_Gaillardet端元图及可选 01~05 成因图）
 ```
 
 ---
@@ -96,10 +98,15 @@ K_mgL  Na_mgL  Ca_mgL  Mg_mgL  CO3_mgL  HCO3_mgL  Cl_mgL  SO4_mgL  NO3_mgL
 
 ## 五、输出说明
 
-**`01_指标计算结果.xlsx`** — 三个工作表
-- `指标结果`：原始数据 + 换算后的 meq/L + 离子平衡 + 12 项指标 + 各指标等级 + IWQI + 饱和指数 + 风险分
-- `离子平衡校核`：阴/阳离子当量合计与 IBE
-- `指标与分级`：只保留指标与等级（含 IWQI 五档），便于直接做表
+**`01_指标计算结果.xlsx`** — 主结果工作簿（按输入字段自动输出最多 8 个工作表）
+- `指标结果`：原始数据 + 换算后的 meq/L + 水化学类型 + 离子平衡与干残渣校核 + 12 项指标 + 各指标等级 + 成因系数/CAI + IWQI + 饱和指数 + 风险分
+- `离子平衡校核`：阴/阳离子当量合计、IBE 与理论干残渣 TDS 校核
+- `指标与分级`：只保留水化学类型、指标与等级（含默认与 PCA 本地化 IWQI 五档），便于直接做表
+- `PCA本地权重对照`：PCA 本地权重、熵权法（EMW）、CRITIC 与 Meireles 默认权重对照
+- `IWQI赋分端点`：记录五项参数的低端首限 L、高端起点 U、实测参考最大值、末档封闭上限 M、参考行数与端点来源
+- `多指标冲突与风险诊断`：指标冲突诊断与地下水临界埋深次生盐渍化预警
+- `农艺淋洗与滴灌堵塞`：作物耐盐减产与滴头化学结垢堵塞风险（LSI）评估
+- `R型因子分析载荷表`：经方差最大旋转的因子载荷矩阵
 
 **`02_离子平衡校核.xlsx`** — 全部样品 + 超限样品清单（附条件格式的判定列）
 
@@ -112,9 +119,9 @@ K_mgL  Na_mgL  Ca_mgL  Mg_mgL  CO3_mgL  HCO3_mgL  Cl_mgL  SO4_mgL  NO3_mgL
 **`04_风险热图.png`** — 每个样品在每个指标上处于「符合 / 边缘 / 超限」哪一档，
 一眼看出**哪些样品是真有问题**（多个指标同时亮红）**哪些只是个别指标偏严**。
 
-**`05_成因图/`** — `python plot_origin.py` 产出（在 WSL 里跑，需 wqchartpy）：
-Piper 三线图 / Gibbs 图 / Durov 图 / Stiff 图（逐样品）/ Schoeller 图。
-读的就是 `01_指标计算结果.xlsx`，口径与主流程一致；按矿化度四档自动配色。
+**`05_成因图/`** — `python plot_origin.py` 产出（按矿化度四档自动配色，口径与主流程一致）：
+- 纯 matplotlib 内置必出：`06_离子比值与阳离子交换成因图.png`（Na/Cl、Ca+Mg vs HCO₃+SO₄、斜率 −1 检验、Ca/SO₄、CAI-1/2、SI 耦合六联图）与 `07_Gaillardet端元混合图.png`；
+- 安装 `wqchartpy` 后同步输出：`01_piper.png` / `02_gibbs.png` / `03_durov.png` / `04_stiff_*.png` / `05_schoeller.png`。
 
 > ✅ **关于 USSL 图分界线（已按原图改正，2026-10-06）**
 >
