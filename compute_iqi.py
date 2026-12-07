@@ -415,17 +415,28 @@ def demo_data(n: int = 24, seed: int = 7) -> pd.DataFrame:
     HCO3, Cl, SO4, CO3 = mg(an[:, 0], "HCO3"), mg(an[:, 1], "Cl"), \
         mg(an[:, 2], "SO4"), mg(an[:, 3], "CO3")
 
-    tds = np.round(K + Na + Ca + Mg + HCO3 + Cl + SO4 + CO3, 1)
+    tds = np.round(K + Na + Ca + Mg + 0.5 * HCO3 + Cl + SO4 + CO3, 1)
+    depths = np.round(rng.uniform(1.2, 8.5, n), 2)
+    aquifers = np.where(depths < 4.5, "潜水", "承压水")
+    landforms = np.where(tds < 800, "山前砾质洪积扇",
+                         np.where(tds < 1800, "扇缘溢出带", "冲洪积细土平原"))
+    textures = np.where(tds < 800, "砂砾", "粉质壤土(亚粘土)")
+    no3 = np.round(rng.uniform(1.5, 35.0, n), 2)
 
     return pd.DataFrame({
         "编号": [f"S{i:02d}" for i in range(1, n + 1)],
         "经度": np.round(rng.uniform(80.5, 82.5, n), 4),
         "纬度": np.round(rng.uniform(43.0, 44.2, n), 4),
+        "含水层类型": aquifers,
+        "地貌单元": landforms,
+        "水位埋深": depths,
+        "包气带或表层土壤质地": textures,
         "pH": np.round(rng.normal(7.7, 0.35, n), 2),
         "EC_uScm": np.round(tds / 0.64, 0),
         "TDS_mgL": tds,
         "K_mgL": K, "Na_mgL": Na, "Ca_mgL": Ca, "Mg_mgL": Mg,
         "CO3_mgL": CO3, "HCO3_mgL": HCO3, "Cl_mgL": Cl, "SO4_mgL": SO4,
+        "NO3_mgL": no3,
     })
 
 
@@ -455,7 +466,8 @@ def load_any(path: Path) -> pd.DataFrame:
 
 
 def check_columns(df: pd.DataFrame) -> list[str]:
-    missing = [f"{i}_mgL" for i in core.REQUIRED_IONS if f"{i}_mgL" not in df.columns]
+    df_norm = core.normalize_input_columns(df)
+    missing = [f"{i}_mgL" for i in core.REQUIRED_IONS if f"{i}_mgL" not in df_norm.columns]
     return missing
 
 
@@ -521,20 +533,42 @@ def main() -> int:
     missing = check_columns(df)
     if missing:
         print("\n[缺少必要的列] " + ", ".join(missing))
-        print("请核对列名——列名必须是 `<离子>_mgL`，例如 Na_mgL、HCO3_mgL。")
+        print("请核对列名——列名支持 `<离子>_mgL`（如 Na_mgL）或简写 `<离子>`（如 Na）。")
         print("可用 `python make_template.py` 生成标准模板。")
         return 1
 
     need_font = setup_cjk_font()
     result = core.run_all(df, ec_col="EC_uScm")
     full, bal, summary = result["full"], result["balance"], result["summary"]
+    pca_w = result.get("pca_weights", pd.DataFrame())
+    iwqi_limits = result.get("iwqi_limits", pd.DataFrame())
+    diag = result.get("diagnosis", pd.DataFrame())
+    agro = result.get("agronomic", pd.DataFrame())
+    fa_tab = result.get("factor_table", pd.DataFrame())
 
     # ---- 写结果 ----
     f1 = out_dir / "01_指标计算结果.xlsx"
+    id_s = df["编号"] if "编号" in df.columns else pd.Series(range(1, len(df) + 1), name="编号")
     with pd.ExcelWriter(f1, engine="openpyxl") as w:
         full.to_excel(w, sheet_name="指标结果", index=False)
         bal.to_excel(w, sheet_name="离子平衡校核", index=False)
         summary.to_excel(w, sheet_name="指标与分级", index=False)
+        if len(pca_w):
+            pca_w.to_excel(w, sheet_name="PCA本地权重对照", index=False)
+        if len(iwqi_limits):
+            iwqi_limits.to_excel(w, sheet_name="IWQI赋分端点", index=False)
+        if len(diag):
+            diag_out = pd.concat([id_s.reset_index(drop=True),
+                                  summary[["水化学类型", "阿列金分类", "SAR", "Na_pct", "RSC", "PI", "IWQI", "IWQI_PCA本地"]].reset_index(drop=True),
+                                  diag.reset_index(drop=True)], axis=1)
+            diag_out.to_excel(w, sheet_name="多指标冲突与风险诊断", index=False)
+        if len(agro):
+            agro_out = pd.concat([id_s.reset_index(drop=True),
+                                  summary[["水化学类型"]].reset_index(drop=True),
+                                  agro.reset_index(drop=True)], axis=1)
+            agro_out.to_excel(w, sheet_name="农艺淋洗与滴灌堵塞", index=False)
+        if len(fa_tab):
+            fa_tab.to_excel(w, sheet_name="R型因子分析载荷表", index=False)
     print(f"[结果] {f1}")
 
     # ---- 离子平衡单独一张 + 超标清单 ----

@@ -1,36 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""成因图绘制：Piper 三线图 / Gibbs 图 / Durov 图 / Stiff 图 / Schoeller 图
+"""成因图绘制：Piper / Gibbs / Durov / Stiff / Schoeller + 离子比值六联图 + Gaillardet 端元图
 
 用途
 ----
-给《灌溉水质分析工具包》补上「水化学成因分析」这一块的图件，
-对应选题诊断文档里的「路径 B：从『评价』升级为『归因』」。
-
-数据来源
---------
-直接复用主流程的中间产物 ``out/01_指标计算结果.xlsx``（工作表「指标结果」），
-里面有原始 mg/L 数据。这样不必重复读 data/ 下的原始表，口径也不会跑偏。
+给《灌溉水质分析工具包》补全完整「水文地球化学成因分析」图件链，
+对应选题诊断文档里的「路径 B：从『评价』升级为『归因』」与知识前提第五章。
 
 输出
 ----
-    out/05_成因图/01_piper.png
-    out/05_成因图/02_gibbs.png
-    out/05_成因图/03_durov.png
-    out/05_成因图/04_stiff.png
-    out/05_成因图/05_schoeller.png
-
-用法
-----
-    cd ~/development/ili_groundwater
-    source .venv/bin/activate
-    python plot_origin.py                 # 默认读 out/01_指标计算结果.xlsx
-    python plot_origin.py 某文件.xlsx       # 也可指定
-
-依赖
-----
-    wqchartpy（Piper / Gibbs / Durov / Stiff / Schoeller 等 11 种水化学图）
-    —— 安装见 requirements.txt
+    out/05_成因图/01_piper.png                      （需 wqchartpy）
+    out/05_成因图/02_gibbs.png                      （需 wqchartpy）
+    out/05_成因图/03_durov.png                      （需 wqchartpy）
+    out/05_成因图/04_stiff_*.png                    （需 wqchartpy）
+    out/05_成因图/05_schoeller.png                  （需 wqchartpy）
+    out/05_成因图/06_离子比值与阳离子交换成因图.png  （纯 matplotlib，内置必出）
+    out/05_成因图/07_Gaillardet端元混合图.png        （纯 matplotlib，内置必出）
 """
 from __future__ import annotations
 
@@ -38,9 +23,9 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
-# 复用主流程的中文字体处理，避免图里中文变方框
 try:
     from compute_iqi import setup_cjk_font
     setup_cjk_font()
@@ -49,26 +34,19 @@ except Exception as exc:  # noqa: BLE001
 
 try:
     from wqchartpy import (triangle_piper, gibbs, durvo, stiff, schoeller)
+    HAS_WQCHARTPY = True
 except ImportError:
-    sys.exit(
-        "[缺少依赖] 没有找到 wqchartpy。\n"
-        "请先安装：uv pip install wqchartpy --index-url https://mirrors.ustc.edu.cn/pypi/simple/"
-    )
+    HAS_WQCHARTPY = False
 
-# --------------------------------------------------------------------------
-# 输入 / 输出目录
-# --------------------------------------------------------------------------
-# 与 compute_iqi.py 保持同一套约定：结果统一出到 H 盘的项目文件夹。
-# 目录不存在（换电脑、H 盘未挂载）时自动回退到脚本同级 out/，不会报错。
-DEFAULT_OUT_DIR = "/mnt/h/伊犁河流域地下水灌溉适宜性评价及盐分风险识别/工具包输出"
-FALLBACK_MAIN_OUT = "out"        # 主流程结果（01_指标计算结果.xlsx）所在目录
+import iqi_core as core
+
+DEFAULT_OUT_DIR = ("/mnt/h/伊犁河流域地下水灌溉适宜性评价及盐分风险识别/工具包输出"
+                   if os.name != "nt" else
+                   "H:/伊犁河流域地下水灌溉适宜性评价及盐分风险识别/工具包输出")
+FALLBACK_MAIN_OUT = "out"
 
 
 def resolve_main_out_dir(cli_value: str | None = None) -> Path:
-    """确定主流程输出目录（读 01_指标计算结果.xlsx 的地方）。
-
-    优先级：--out 参数 > 环境变量 IQI_OUT_DIR > DEFAULT_OUT_DIR > 本地 out/。
-    """
     candidates = [cli_value, os.environ.get("IQI_OUT_DIR"), DEFAULT_OUT_DIR]
     for cand in candidates:
         if not cand:
@@ -79,9 +57,8 @@ def resolve_main_out_dir(cli_value: str | None = None) -> Path:
     return Path(FALLBACK_MAIN_OUT)
 
 
-OUT_DIR = Path("out/05_成因图")   # 占位，main() 里会用真实主输出目录重设
+OUT_DIR = Path("out/05_成因图")
 
-# 本项目 schema（<离子>_mgL）→ wqchartpy 需要的列名（纯离子名）
 ION_MAP = {
     "Ca": "Ca_mgL",
     "Mg": "Mg_mgL",
@@ -95,13 +72,6 @@ ION_MAP = {
 
 
 def _tds_bands(tds: pd.Series):
-    """按矿化度分 4 档，返回 (颜色/图例标签列表, 样品所属档位索引)。
-
-    ⚠ 图例文字用英文：wqchartpy 内部调用 plt.legend() 时没有传 fontproperties，
-    图例文字会退回 DejaVu Sans，中文会渲染成方块（坐标轴文字不受影响，
-    因为 rcParams['font.sans-serif'] 只对之后新建的文本生效）。
-    这几个术语本身是国际通用写法，用英文也符合投稿习惯。
-    """
     bands = [
         ("#2E7D32", "Fresh (TDS<1000)"),
         ("#F9A825", "Slightly saline (1000-3000)"),
@@ -117,13 +87,18 @@ def _tds_bands(tds: pd.Series):
     counts = [int((idx == k).sum()) for k in range(len(bands))]
     print("[配色] 按矿化度分 4 档着色：" +
           "，".join(f"{z} {c}" for z, c in zip(zh, counts)))
-    return bands, idx
+    return bands, idx, zh
 
 
-def load_data(path: Path) -> pd.DataFrame:
-    """读主流程结果表，返回 wqchartpy 口径的 DataFrame（mg/L）。"""
+def load_data(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """读主流程结果表，返回 (wqchartpy_df, 完整指标表 full_df)。"""
     df = pd.read_excel(path, sheet_name="指标结果")
     print(f"[输入] {path}   共 {len(df)} 行 × {len(df.columns)} 列")
+    df = core.normalize_input_columns(df)
+
+    # 若表中尚未包含新增的成因列，自动调 core.run_all 补齐
+    if "CAI_1" not in df.columns or "SI_方解石" not in df.columns:
+        df = core.run_all(df)["full"]
 
     out = pd.DataFrame(index=df.index)
     missing = []
@@ -133,7 +108,6 @@ def load_data(path: Path) -> pd.DataFrame:
         else:
             missing.append(src)
 
-    # TDS 供 Gibbs / Durov 图使用；没有实测值就用离子加和近似，并明确告知
     if "TDS_mgL" in df.columns:
         out["TDS"] = pd.to_numeric(df["TDS_mgL"], errors="coerce")
         print("[TDS] 使用实测值")
@@ -141,13 +115,11 @@ def load_data(path: Path) -> pd.DataFrame:
         out["TDS"] = out[[c for c in ION_MAP if c in out.columns]].sum(axis=1)
         print("[TDS] 无实测值，用八大离子质量浓度加和近似（图件解释时需说明）")
 
-    # pH 供 Durov 图使用
     if "pH" in df.columns:
         out["pH"] = pd.to_numeric(df["pH"], errors="coerce")
 
-    bands, band_idx = _tds_bands(out["TDS"])
+    bands, band_idx, _ = _tds_bands(out["TDS"])
 
-    # Sample 列供 Stiff 图逐样品导出，必须是唯一样品号
     id_col = next((c for c in ("编号", "Sample", "ID", "id") if c in df.columns), None)
     if id_col:
         out["Sample"] = df[id_col].astype(str)
@@ -156,22 +128,7 @@ def load_data(path: Path) -> pd.DataFrame:
         out["Sample"] = [f"S{i + 1:03d}" for i in range(len(df))]
         print("[标签] 未找到编号列，自动编号 S001, S002 ...")
 
-    # ⚠ Label 决定图例条目数：wqchartpy 为每个「不同 Label」画一个图例项。
-    #   若直接用 24 个样品号，图例会有 24 项，撑出大片空白并溢出图框。
-    #   所以这里按矿化度分档做 Label（图例只 2~4 项），并在图例里直接说明分档含义。
     out["Label"] = [bands[k][1] for k in band_idx]
-    # wqchartpy 内部遇到重复 Label 会置空，因此每档只标注第一个点，图面更干净；
-    # 想改成逐样品标注，把下一行取消注释即可（图例会变长）。
-    # out["Label"] = out["Sample"]
-
-    # wqchartpy 的绘图函数还要求以下「样式列」（少一个就 KeyError）：
-    #   Label —— 图例/点标注；Sample —— Stiff 逐样品导出；Marker —— 散点形状
-    #   Size —— 散点大小；Color —— 散点颜色；Alpha —— 透明度
-    #
-    # ⚠ Color 必须传「颜色字符串」，不能传数值：
-    #   triangle_piper / hfed 能处理数值型 Color（会同屏画色标），
-    #   但 gibbs / durvo 直接就是 color=df.at[i,'Color']，传 numpy 标量会抛
-    #   TypeError: object of type 'numpy.float64' has no len()。
     out["Marker"] = "o"
     out["Size"] = 30
     out["Alpha"] = 0.6
@@ -180,11 +137,12 @@ def load_data(path: Path) -> pd.DataFrame:
     if missing:
         print(f"[警告] 结果表里缺少这些列，相关图件会跳过：{missing}")
 
-    # 丢弃离子全缺的行
     need = [c for c in ION_MAP if c in out.columns]
-    out = out.dropna(subset=need, how="all").reset_index(drop=True)
+    valid_mask = out[need].notna().any(axis=1)
+    out = out[valid_mask].reset_index(drop=True)
+    df_valid = df[valid_mask].reset_index(drop=True)
     print(f"[清洗] 有效样品 {len(out)} 个")
-    return out
+    return out, df_valid
 
 
 def draw(name, module, df, **kwargs):
@@ -197,8 +155,6 @@ def draw(name, module, df, **kwargs):
     target = OUT_DIR / f"{name}.png"
     base = str(target)[: -len(".png")]
     try:
-        # 注意：wqchartpy 内部是 savefig(figname + '.' + figformat)，
-        # 所以 figname 要传「不带扩展名」的路径，否则会出来 xxx..png。
         module.plot(df, unit="mg/L", figname=base, figformat="png", **kwargs)
         if per_sample:
             made = sorted(OUT_DIR.glob(f"{name}_*png"))
@@ -211,10 +167,192 @@ def draw(name, module, df, **kwargs):
         print(f"  [失败] {name}: {type(exc).__name__}: {exc}")
 
 
+def plot_hydrogeochem_ratios(full_df: pd.DataFrame, wq_df: pd.DataFrame, out_png: Path):
+    """绘制《水文地球化学》成因指纹六联图（离子比值 + 阳离子交换 -1 斜率线 + 氯碱指数 + 饱和指数）。"""
+    import matplotlib.pyplot as plt
+
+    na = pd.to_numeric(full_df["Na_meq"], errors="coerce")
+    k = pd.to_numeric(full_df["K_meq"], errors="coerce")
+    ca = pd.to_numeric(full_df["Ca_meq"], errors="coerce")
+    mg = pd.to_numeric(full_df["Mg_meq"], errors="coerce")
+    cl = pd.to_numeric(full_df["Cl_meq"], errors="coerce")
+    so4 = pd.to_numeric(full_df["SO4_meq"], errors="coerce")
+    hco3 = pd.to_numeric(full_df["HCO3_meq"], errors="coerce")
+    cai1 = pd.to_numeric(full_df["CAI_1"], errors="coerce")
+    cai2 = pd.to_numeric(full_df["CAI_2"], errors="coerce")
+    si_cal = pd.to_numeric(full_df["SI_方解石"], errors="coerce")
+    si_dol = pd.to_numeric(full_df["SI_白云石"], errors="coerce")
+    si_gyp = pd.to_numeric(full_df["SI_石膏"], errors="coerce")
+    colors = wq_df["Color"].tolist()
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 11.2))
+
+    # (a) Na+ vs Cl- (meq/L)
+    ax = axes[0, 0]
+    lim_a = max(float(np.nanmax(np.r_[cl, na])) * 1.12, 5.0)
+    ax.plot([0, lim_a], [0, lim_a], "--", color="#5F5E5A", lw=1.2, label="1:1 岩盐溶解线")
+    ax.scatter(cl, na, c=colors, s=48, edgecolors="white", linewidths=0.6, zorder=3)
+    ax.set_xlim(0, lim_a)
+    ax.set_ylim(0, lim_a)
+    ax.set_xlabel(r"$\mathrm{Cl^-}$ (meq/L)")
+    ax.set_ylabel(r"$\mathrm{Na^+}$ (meq/L)")
+    ax.set_title(r"(a) 钠氯比 $\gamma\mathrm{Na^+}$ vs $\gamma\mathrm{Cl^-}$（岩盐溶解 vs 硅酸盐/交换）")
+    ax.text(0.05, 0.86, "1:1 上方：硅酸盐风化\n或正向阳离子交换(Ca换Na)",
+            transform=ax.transAxes, fontsize=8.5, color="#1F4E79",
+            bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+    ax.text(0.52, 0.10, "1:1 下方：反向阳离子交换",
+            transform=ax.transAxes, fontsize=8.5, color="#843C0C",
+            bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+    ax.legend(loc="lower right", fontsize=8.5)
+
+    # (b) (Ca2+ + Mg2+) vs (HCO3- + SO42-) (meq/L)
+    ax = axes[0, 1]
+    x_b = hco3 + so4
+    y_b = ca + mg
+    lim_b = max(float(np.nanmax(np.r_[x_b, y_b])) * 1.12, 5.0)
+    ax.plot([0, lim_b], [0, lim_b], "--", color="#5F5E5A", lw=1.2, label="1:1 碳酸盐+硫酸盐溶解线")
+    ax.scatter(x_b, y_b, c=colors, s=48, edgecolors="white", linewidths=0.6, zorder=3)
+    ax.set_xlim(0, lim_b)
+    ax.set_ylim(0, lim_b)
+    ax.set_xlabel(r"$\mathrm{HCO_3^- + SO_4^{2-}}$ (meq/L)")
+    ax.set_ylabel(r"$\mathrm{Ca^{2+} + Mg^{2+}}$ (meq/L)")
+    ax.set_title(r"(b) $(\mathrm{Ca^{2+}+Mg^{2+}})$ vs $(\mathrm{HCO_3^-+SO_4^{2-}})$（溶滤 vs 交换）")
+    ax.text(0.42, 0.12, "1:1 下方：Ca+Mg 相对亏损\n（正向阳离子交换或方解石沉淀）",
+            transform=ax.transAxes, fontsize=8.5, color="#1F4E79",
+            bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+    ax.legend(loc="upper left", fontsize=8.5)
+
+    # (c) 阳离子交换 -1 斜率验证图：(Ca+Mg)-(HCO3+SO4) vs (Na+K)-Cl
+    ax = axes[0, 2]
+    x_c = (na + k) - cl
+    y_c = (ca + mg) - (hco3 + so4)
+    lim_c = max(float(np.nanmax(np.abs(np.r_[x_c, y_c]))) * 1.2, 3.0)
+    ax.axhline(0, color="#D0CECE", lw=0.8)
+    ax.axvline(0, color="#D0CECE", lw=0.8)
+    ax.plot([-lim_c, lim_c], [lim_c, -lim_c], "--", color="#C62828", lw=1.2, label="理论阳离子交换线 (斜率 = -1)")
+    valid_c = x_c.notna() & y_c.notna()
+    if valid_c.sum() >= 3 and x_c[valid_c].std() > 1e-6:
+        slope, intercept = np.polyfit(x_c[valid_c], y_c[valid_c], 1)
+        r_val = np.corrcoef(x_c[valid_c], y_c[valid_c])[0, 1]
+        xs_fit = np.linspace(float(x_c[valid_c].min()), float(x_c[valid_c].max()), 50)
+        ax.plot(xs_fit, slope * xs_fit + intercept, "-", color="#1F4E79", lw=1.3,
+                label=f"实测拟合: y={slope:.2f}x+{intercept:.2f} ($R^2$={r_val**2:.2f})")
+    ax.scatter(x_c, y_c, c=colors, s=48, edgecolors="white", linewidths=0.6, zorder=3)
+    ax.set_xlim(-lim_c, lim_c)
+    ax.set_ylim(-lim_c, lim_c)
+    ax.set_xlabel(r"$(\mathrm{Na^+ + K^+}) - \mathrm{Cl^-}$ (meq/L)")
+    ax.set_ylabel(r"$(\mathrm{Ca^{2+} + Mg^{2+}}) - (\mathrm{HCO_3^- + SO_4^{2-}})$ (meq/L)")
+    ax.set_title("(c) 阳离子交替吸附黄金判据（斜率 -1 检验）")
+    ax.legend(loc="upper right", fontsize=8)
+
+    # (d) Ca2+ vs SO42- (meq/L) —— 石膏溶解与脱白云石化/方解石沉淀检验
+    ax = axes[1, 0]
+    lim_d = max(float(np.nanmax(np.r_[so4, ca])) * 1.12, 5.0)
+    ax.plot([0, lim_d], [0, lim_d], "--", color="#5F5E5A", lw=1.2, label="1:1 石膏全等溶解线")
+    ax.scatter(so4, ca, c=colors, s=48, edgecolors="white", linewidths=0.6, zorder=3)
+    ax.set_xlim(0, lim_d)
+    ax.set_ylim(0, lim_d)
+    ax.set_xlabel(r"$\mathrm{SO_4^{2-}}$ (meq/L)")
+    ax.set_ylabel(r"$\mathrm{Ca^{2+}}$ (meq/L)")
+    ax.set_title(r"(d) 钙硫比 $\gamma\mathrm{Ca^{2+}}$ vs $\gamma\mathrm{SO_4^{2-}}$（石膏溶解 vs 脱钙）")
+    ax.text(0.40, 0.12, "1:1 下方：Ca 相对 SO4 亏损\n（方解石沉淀/脱白云石化/正向交换）",
+            transform=ax.transAxes, fontsize=8.5, color="#843C0C",
+            bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+    ax.legend(loc="upper left", fontsize=8.5)
+
+    # (e) 氯碱指数 CAI-1 vs CAI-2 (Schoeller 1965)
+    ax = axes[1, 1]
+    ax.axhline(0, color="#5F5E5A", lw=1.0, ls="--")
+    ax.axvline(0, color="#5F5E5A", lw=1.0, ls="--")
+    ax.scatter(cai1, cai2, c=colors, s=48, edgecolors="white", linewidths=0.6, zorder=3)
+    ax.set_xlabel(r"$\mathrm{CAI\text{-}1 = [Cl^- - (Na^+ + K^+)] / Cl^-}$")
+    ax.set_ylabel(r"$\mathrm{CAI\text{-}2 = [Cl^- - (Na^+ + K^+)] / (SO_4^{2-} + HCO_3^- + CO_3^{2-} + NO_3^-)}$")
+    ax.set_title("(e) Schoeller 氯碱指数（CAI-1 vs CAI-2）")
+    ax.text(0.05, 0.10, "左下象限 (CAI<0)：\n正向交换（水Ca/Mg换出土壤Na）",
+            transform=ax.transAxes, fontsize=8.5, color="#1F4E79",
+            bbox=dict(facecolor="#E8F1F5", alpha=0.85, edgecolor="none"))
+    ax.text(0.48, 0.82, "右上象限 (CAI>0)：\n反向交换（水Na换出土壤Ca/Mg）",
+            transform=ax.transAxes, fontsize=8.5, color="#843C0C",
+            bbox=dict(facecolor="#FCE4D6", alpha=0.85, edgecolor="none"))
+
+    # (f) 矿物饱和指数耦合：SI_石膏 vs SI_方解石 & SI_白云石（脱白云石化检验）
+    ax = axes[1, 2]
+    ax.axhspan(-0.3, 0.3, color="#5DCAA5", alpha=0.15, label="平衡带 (|SI| ≤ 0.3)")
+    ax.axhline(0, color="#2E7D32", lw=1.0, ls="--")
+    ax.axvline(0, color="#5F5E5A", lw=0.8, ls=":")
+    ax.scatter(si_gyp, si_cal, c="#1F77B4", s=46, marker="o", alpha=0.85, label="SI_方解石 (Calcite)")
+    ax.scatter(si_gyp, si_dol, c="#FF7F0E", s=46, marker="^", alpha=0.85, label="SI_白云石 (Dolomite)")
+    ax.set_xlabel("SI_石膏 (Gypsum)")
+    ax.set_ylabel("碳酸盐矿物饱和指数 SI")
+    ax.set_title("(f) 矿物饱和指数（方解石/白云石 vs 石膏）")
+    ax.legend(loc="best", fontsize=8.5)
+
+    fig.suptitle(f"地下水《水文地球化学》成因指纹与水—岩相互作用六联图（n={len(full_df)}）", fontsize=14)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.savefig(out_png, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  [出图] {out_png}")
+
+
+def plot_gaillardet(full_df: pd.DataFrame, wq_df: pd.DataFrame, out_png: Path):
+    """绘制 Gaillardet et al. (1999) 端元混合双对数图（摩尔比 mmol/mmol）。"""
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Ellipse
+
+    ca_na = pd.to_numeric(full_df["Gaillardet_Ca_Na_mol"], errors="coerce")
+    hco3_na = pd.to_numeric(full_df["Gaillardet_HCO3_Na_mol"], errors="coerce")
+    mg_na = pd.to_numeric(full_df["Gaillardet_Mg_Na_mol"], errors="coerce")
+    colors = wq_df["Color"].tolist()
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+
+    # (a) Ca/Na vs HCO3/Na (molar ratio)
+    ax = axes[0]
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(1e-2, 1e2)
+    ax.set_ylim(1e-2, 1e3)
+    # 三大端元典型范围框 (Gaillardet et al., 1999)
+    ax.add_patch(Ellipse((0.15, 0.05), width=0.22, height=0.08, facecolor="#FCE4D6", edgecolor="#C65911", ls="--", alpha=0.6))
+    ax.text(0.15, 0.025, "蒸发岩端元\n(Evaporites)", ha="center", va="top", fontsize=8.5, color="#843C0C")
+    ax.add_patch(Ellipse((0.35, 2.0), width=0.45, height=3.0, facecolor="#E2EFDA", edgecolor="#375623", ls="--", alpha=0.6))
+    ax.text(0.35, 2.0, "硅酸盐岩端元\n(Silicates)", ha="center", va="center", fontsize=8.5, color="#274E13")
+    ax.add_patch(Ellipse((30.0, 90.0), width=45.0, height=120.0, facecolor="#D9E1F2", edgecolor="#1F4E79", ls="--", alpha=0.6))
+    ax.text(28.0, 90.0, "碳酸盐岩端元\n(Carbonates)", ha="center", va="center", fontsize=8.5, color="#1F4E79")
+
+    ax.scatter(ca_na, hco3_na, c=colors, s=52, edgecolors="white", linewidths=0.7, zorder=4)
+    ax.set_xlabel(r"$\mathrm{Ca^{2+} / Na^+}$ (mmol/L 摩尔比)")
+    ax.set_ylabel(r"$\mathrm{HCO_3^- / Na^+}$ (mmol/L 摩尔比)")
+    ax.set_title(r"(a) Gaillardet 端元图：$\mathrm{HCO_3^-/Na^+}$ vs $\mathrm{Ca^{2+}/Na^+}$")
+
+    # (b) Ca/Na vs Mg/Na (molar ratio)
+    ax = axes[1]
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(1e-2, 1e2)
+    ax.set_ylim(1e-3, 1e2)
+    ax.add_patch(Ellipse((0.15, 0.015), width=0.20, height=0.02, facecolor="#FCE4D6", edgecolor="#C65911", ls="--", alpha=0.6))
+    ax.text(0.15, 0.006, "蒸发岩端元\n(Evaporites)", ha="center", va="top", fontsize=8.5, color="#843C0C")
+    ax.add_patch(Ellipse((0.35, 0.24), width=0.45, height=0.30, facecolor="#E2EFDA", edgecolor="#375623", ls="--", alpha=0.6))
+    ax.text(0.35, 0.24, "硅酸盐岩端元\n(Silicates)", ha="center", va="center", fontsize=8.5, color="#274E13")
+    ax.add_patch(Ellipse((30.0, 12.0), width=45.0, height=16.0, facecolor="#D9E1F2", edgecolor="#1F4E79", ls="--", alpha=0.6))
+    ax.text(28.0, 12.0, "碳酸盐岩端元\n(Carbonates)", ha="center", va="center", fontsize=8.5, color="#1F4E79")
+
+    ax.scatter(ca_na, mg_na, c=colors, s=52, edgecolors="white", linewidths=0.7, zorder=4)
+    ax.set_xlabel(r"$\mathrm{Ca^{2+} / Na^+}$ (mmol/L 摩尔比)")
+    ax.set_ylabel(r"$\mathrm{Mg^{2+} / Na^+}$ (mmol/L 摩尔比)")
+    ax.set_title(r"(b) Gaillardet 端元图：$\mathrm{Mg^{2+}/Na^+}$ vs $\mathrm{Ca^{2+}/Na^+}$")
+
+    fig.suptitle(f"Gaillardet 水文地球化学岩石风化端元混合图（摩尔比，n={len(full_df)}）", fontsize=13)
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(out_png, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  [出图] {out_png}")
+
+
 def main():
     global OUT_DIR
 
-    # 解析 --out <目录>（可选）：显式指定主流程结果所在的输出根目录
     raw = list(sys.argv[1:])
     out_arg = None
     src_arg = None
@@ -231,7 +369,6 @@ def main():
             src_arg = a
         i += 1
 
-    # 主流程结果所在目录（读 01_指标计算结果.xlsx）
     main_out = resolve_main_out_dir(out_arg)
 
     if src_arg:
@@ -239,7 +376,6 @@ def main():
     else:
         src = main_out / "01_指标计算结果.xlsx"
         if not src.exists():
-            # 兼容：H 盘没有、但本地 out/ 有的情况
             local = Path(FALLBACK_MAIN_OUT) / "01_指标计算结果.xlsx"
             if local.exists():
                 src = local
@@ -249,30 +385,34 @@ def main():
             "请先跑一次主流程生成结果表：python compute_iqi.py --demo"
         )
 
-    # 成因图统一出到主输出目录下的 05_成因图/
     OUT_DIR = src.parent / "05_成因图"
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     print(f"[输入] {src}")
     print(f"[输出] {OUT_DIR}")
-    df = load_data(src)
+    wq_df, full_df = load_data(src)
 
-    print("\n开始出图（wqchartpy）...")
-    draw("01_piper", triangle_piper, df,
-         required=["Ca", "Mg", "Na", "K", "HCO3", "CO3", "Cl", "SO4"])
-    draw("02_gibbs", gibbs, df, required=["Na", "Ca", "HCO3", "Cl", "TDS"])
-    draw("03_durov", durvo, df,
-         required=["Ca", "Mg", "Na", "K", "HCO3", "CO3", "Cl", "SO4", "pH", "TDS"])
-    draw("04_stiff", stiff, df, per_sample=True,
-         required=["Sample", "Ca", "Mg", "Na", "K", "HCO3", "Cl", "SO4"])
-    draw("05_schoeller", schoeller, df,
-         required=["Ca", "Mg", "Na", "K", "Cl", "SO4", "HCO3"])
+    # 1. 绘制纯 matplotlib 内置的《水文地球化学》成因六联图与 Gaillardet 端元图
+    print("\n开始绘制《水文地球化学》离子比值、阳离子交换与 Gaillardet 端元图...")
+    plot_hydrogeochem_ratios(full_df, wq_df, OUT_DIR / "06_离子比值与阳离子交换成因图.png")
+    plot_gaillardet(full_df, wq_df, OUT_DIR / "07_Gaillardet端元混合图.png")
 
-    print(f"\n完成。图件在 {OUT_DIR}/")
-    print("说明：Stiff 图 wqchartpy 是逐样品出图的（每个样点一张），不生成汇总图；")
-    print("      若只要少数代表样品的 Stiff 图，请先对 df 做子集再调用。")
-    print("提醒：发表前请核对各图的引用出处——")
-    print("      Piper(1944)、Gibbs(1970)、Durov(1948)、Stiff(1951)、Schoeller(1965)")
+    # 2. 若环境中已安装 wqchartpy，继续绘制 Piper / Gibbs / Durov / Stiff / Schoeller
+    if HAS_WQCHARTPY:
+        print("\n开始出图（wqchartpy：Piper / Gibbs / Durov / Stiff / Schoeller）...")
+        draw("01_piper", triangle_piper, wq_df,
+             required=["Ca", "Mg", "Na", "K", "HCO3", "CO3", "Cl", "SO4"])
+        draw("02_gibbs", gibbs, wq_df, required=["Na", "Ca", "HCO3", "Cl", "TDS"])
+        draw("03_durov", durvo, wq_df,
+             required=["Ca", "Mg", "Na", "K", "HCO3", "CO3", "Cl", "SO4", "pH", "TDS"])
+        draw("04_stiff", stiff, wq_df, per_sample=True,
+             required=["Sample", "Ca", "Mg", "Na", "K", "HCO3", "Cl", "SO4"])
+        draw("05_schoeller", schoeller, wq_df,
+             required=["Ca", "Mg", "Na", "K", "Cl", "SO4", "HCO3"])
+    else:
+        print("\n[提示] 当前 Python 环境未安装 wqchartpy，已跳过 01~05 图（WSL 环境可跑）；06、07 成因大图已生成。")
+
+    print(f"\n完成。成因图件均保存在 {OUT_DIR}/")
 
 
 if __name__ == "__main__":
